@@ -250,7 +250,7 @@ local editWeaponMin, editWeaponMax, editDpsMin, editDpsMax, editSpeedMin, editSp
 local editArmorMin, editArmorMax
 local editReqLevelMin, editReqLevelMax
 local checkUsableOnly, checkPawnUpgrades, editBuyoutGold, editBuyoutSilver, editBuyoutCopper
-local btnSearch, btnClear, txtStatus
+local btnFullScan, btnSearch, btnClear, txtStatus
 local statContainer
 local sortBar, sortActiveText, emptyText
 local sortButtons = {}
@@ -1728,7 +1728,7 @@ function UI:Initialize()
 
     local lpScroll = CreateFrame("ScrollFrame", "FGS_LeftScroll", leftPanel, "UIPanelScrollFrameTemplate")
     lpScroll:SetPoint("TOPLEFT", 5, -5)
-    lpScroll:SetPoint("BOTTOMRIGHT", -25, 40)
+    lpScroll:SetPoint("BOTTOMRIGHT", -25, 68)
     StripScrollbar(lpScroll)
 
     lpScrollChild = CreateFrame("Frame", nil, lpScroll)
@@ -1743,6 +1743,33 @@ function UI:Initialize()
 
     LayoutFilterPanel()
     SyncCascadeControls()
+
+    btnFullScan = CreateFrame("Button", "FGS_BtnFullScan", leftPanel, "UIPanelButtonTemplate")
+    btnFullScan:SetSize(256, 22)
+    btnFullScan:SetPoint("BOTTOMLEFT", 10, 39)
+    btnFullScan:SetText(L.BTN_FULL_SCAN or "Full Gear Scan")
+    btnFullScan:SetScript("OnClick", function()
+        if AGS.StartFullScan then AGS:StartFullScan() end
+    end)
+    btnFullScan:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(L.TT_FULL_SCAN_TITLE or "Full Equipment Scan", 1, 0.82, 0)
+        GameTooltip:AddLine(L.TT_FULL_SCAN_BODY or "Scans all AH equipment once so random-enchant stats match instantly on Search AH. Also captures Auctionator Full Scans automatically.", 1, 1, 1, true)
+        if AGS.GetSnapshotInfo then
+            local count, scanTime = AGS:GetSnapshotInfo()
+            if count > 0 then
+                local ageSec = math.max(0, ((time and time()) or math.floor((GetTime and GetTime()) or 0)) - (scanTime or 0))
+                local ageStr = ageSec < 60 and (ageSec .. "s") or (math.floor(ageSec / 60) .. "m")
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(string.format(L.TT_FULL_SCAN_CACHED or "Cached snapshot: %d gear links (%s ago)", count, ageStr), 0.2, 1, 0.2)
+            else
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(L.TT_FULL_SCAN_EMPTY or "Cached snapshot: None yet", 0.7, 0.7, 0.7)
+            end
+        end
+        GameTooltip:Show()
+    end)
+    btnFullScan:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     btnSearch = CreateFrame("Button", nil, leftPanel, "UIPanelButtonTemplate")
     btnSearch:SetSize(124, 25)

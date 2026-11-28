@@ -9,7 +9,8 @@
 ## X-Website: https://github.com/Madsebase/ForeverGearScanner
 ## X-Curse-Project-ID: 1802449
 ## IconTexture: Interface\AddOns\ForeverGearScanner\Textures\Logo
-## OptionalDependencies: Pawn
+## OptionalDependencies: Pawn, Auctionator
+## SavedVariables: ForeverGearScannerCache
 
 locale.lua
 core.lua
