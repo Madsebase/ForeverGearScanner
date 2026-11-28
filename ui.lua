@@ -1358,11 +1358,11 @@ local function PopulateCard(card, item)
     card.qStrip:SetVertexColor(r, g, b)
     card.nameText:SetWidth(0)
     local displayName = item.link or item.name
-    if not item.resolvedItemLink and item.name and item.link then
-        local linkLabel = string.match(item.link, "|h%[(.-)%]|h")
-        if linkLabel and #item.name > #linkLabel then
-            displayName = "[" .. item.name .. "]"
-        end
+    local linkLabel = item.link and string.match(item.link, "|h%[(.-)%]|h")
+    if string.find(item.link or "", "|H", 1, true) and (not linkLabel or linkLabel == "") then
+        displayName = (item.name and item.name ~= "") and ("[" .. item.name .. "]") or string.format(L.ITEM_PREFIX or "Item #%d", item.itemID or 0)
+    elseif not item.resolvedItemLink and item.name and linkLabel and #item.name > #linkLabel then
+        displayName = "[" .. item.name .. "]"
     end
     card.nameText:SetText(displayName)
     card.nameText:SetTextColor(r, g, b)

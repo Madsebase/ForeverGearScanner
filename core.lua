@@ -1408,6 +1408,29 @@ local function QueuePendingHyperlink(item, itemLink)
     end
 end
 
+local function RepairHyperlinkName(itemLink, fallbackName)
+    if not itemLink or itemLink == "" then return itemLink end
+    local label = ExtractLinkDisplayName(itemLink)
+    if label and label ~= "" then
+        return itemLink
+    end
+    local chosen = (fallbackName and fallbackName ~= "") and fallbackName or nil
+    if not chosen and C_Item and C_Item.GetItemInfo then
+        local infoName, fullLink = C_Item.GetItemInfo(itemLink)
+        local fullLabel = fullLink and ExtractLinkDisplayName(fullLink) or nil
+        if fullLabel and fullLabel ~= "" then
+            chosen = fullLabel
+        elseif infoName and infoName ~= "" then
+            chosen = infoName
+        end
+    end
+    if chosen and chosen ~= "" then
+        local safeName = string.gsub(chosen, "%%", "%%%%")
+        return (string.gsub(itemLink, "|h%[.-%]|h", "|h[" .. safeName .. "]|h", 1))
+    end
+    return itemLink
+end
+
 local function ApplyResolvedItemLink(item, itemLink, skipCacheRecord)
     if not item or not itemLink or itemLink == "" then return false end
 
@@ -1417,6 +1440,10 @@ local function ApplyResolvedItemLink(item, itemLink, skipCacheRecord)
         return false
     end
 
+    local titleFromTip = newParsed.allLines[1]
+    local fallbackName = (titleFromTip and titleFromTip ~= "" and titleFromTip) or item.name
+    itemLink = RepairHyperlinkName(itemLink, fallbackName)
+
     item.pendingHyperlink = nil
     item._hyperlinkRetries = nil
     item.resolvedItemLink = itemLink
@@ -1425,8 +1452,8 @@ local function ApplyResolvedItemLink(item, itemLink, skipCacheRecord)
     local linkName = ExtractLinkDisplayName(itemLink)
     if linkName and linkName ~= "" then
         item.name = linkName
-    elseif newParsed.allLines[1] and newParsed.allLines[1] ~= "" then
-        item.name = newParsed.allLines[1]
+    elseif fallbackName and fallbackName ~= "" then
+        item.name = fallbackName
     end
 
     item.parsed = newParsed
@@ -2330,6 +2357,14 @@ local function QueueBrowseBatch(results)
     scanState.phase = SCAN_STATE_PROCESSING
 end
 
+local function ItemLinksMatch(a, b)
+    if not a or not b or a == "" or b == "" then return false end
+    if a == b then return true end
+    local payA = string.match(a, "|H(item:[^|]+)|h")
+    local payB = string.match(b, "|H(item:[^|]+)|h")
+    return payA ~= nil and payA == payB
+end
+
 local function FindMatchingSearchResult(itemKey, targetLink, requireBuyout)
     local numResults = C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
     if numResults == 0 then return nil, 0 end
@@ -2347,7 +2382,7 @@ local function FindMatchingSearchResult(itemKey, targetLink, requireBuyout)
                 if not firstValid then
                     firstValid = info
                 end
-                if targetLink and targetLink ~= "" and info.itemLink == targetLink then
+                if targetLink and targetLink ~= "" and ItemLinksMatch(info.itemLink, targetLink) then
                     exactMatch = info
                     break
                 end
