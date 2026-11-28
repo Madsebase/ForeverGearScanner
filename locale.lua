@@ -153,6 +153,7 @@ local UI_STRINGS = {
         TT_FULL_SCAN_TITLE = "Full Equipment Scan",
         TT_FULL_SCAN_BODY = "Scans all AH equipment once so random-enchant stats match instantly on Search AH. Also captures Auctionator Full Scans automatically.",
         TT_FULL_SCAN_CACHED = "Cached snapshot: %d gear links (%s ago)",
+        TT_FULL_SCAN_CACHED_NO_TIME = "Cached snapshot: %d gear links",
         TT_FULL_SCAN_EMPTY = "Cached snapshot: None yet",
     },
     deDE = {

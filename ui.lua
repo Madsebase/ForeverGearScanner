@@ -1758,10 +1758,14 @@ function UI:Initialize()
         if AGS.GetSnapshotInfo then
             local count, scanTime = AGS:GetSnapshotInfo()
             if count > 0 then
-                local ageSec = math.max(0, ((time and time()) or math.floor((GetTime and GetTime()) or 0)) - (scanTime or 0))
-                local ageStr = ageSec < 60 and (ageSec .. "s") or (math.floor(ageSec / 60) .. "m")
                 GameTooltip:AddLine(" ")
-                GameTooltip:AddLine(string.format(L.TT_FULL_SCAN_CACHED or "Cached snapshot: %d gear links (%s ago)", count, ageStr), 0.2, 1, 0.2)
+                if scanTime and scanTime > 0 then
+                    local ageSec = math.max(0, ((time and time()) or math.floor((GetTime and GetTime()) or 0)) - scanTime)
+                    local ageStr = ageSec < 60 and (ageSec .. "s") or (math.floor(ageSec / 60) .. "m")
+                    GameTooltip:AddLine(string.format(L.TT_FULL_SCAN_CACHED or "Cached snapshot: %d gear links (%s ago)", count, ageStr), 0.2, 1, 0.2)
+                else
+                    GameTooltip:AddLine(string.format(L.TT_FULL_SCAN_CACHED_NO_TIME or "Cached snapshot: %d gear links", count), 0.2, 1, 0.2)
+                end
             else
                 GameTooltip:AddLine(" ")
                 GameTooltip:AddLine(L.TT_FULL_SCAN_EMPTY or "Cached snapshot: None yet", 0.7, 0.7, 0.7)
