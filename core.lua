@@ -25,6 +25,7 @@ AGS.Filters = {
 }
 
 AGS.IsScanning = false
+AGS.IsFullScanning = false
 AGS.SortKey = "buyout"
 AGS.SortDescending = false
 
@@ -40,29 +41,64 @@ f:RegisterEvent("AUCTION_HOUSE_CLOSED")
 f:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
 f:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
 f:RegisterEvent("ITEM_KEY_ITEM_INFO_RECEIVED")
+f:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 f:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
+f:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
 f:RegisterEvent("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
 f:RegisterEvent("AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED")
 f:RegisterEvent("AUCTION_HOUSE_BROWSE_FAILURE")
+f:RegisterEvent("AUCTION_HOUSE_PURCHASE_COMPLETED")
+f:RegisterEvent("AUCTION_HOUSE_SHOW_ERROR")
+f:RegisterEvent("UI_ERROR_MESSAGE")
 
-local SCAN_STATE_IDLE       = 0
-local SCAN_STATE_BROWSING   = 1
-local SCAN_STATE_PROCESSING = 2
-local SCAN_STATE_THROTTLED  = 3
+local SCAN_STATE_IDLE              = 0
+local SCAN_STATE_BROWSING          = 1
+local SCAN_STATE_PROCESSING        = 2
+local SCAN_STATE_THROTTLED         = 3
+local SCAN_STATE_REPLICATE_WAIT    = 4
+local SCAN_STATE_REPLICATE_PROCESS = 5
+
+local CACHE_TTL_SECONDS           = 1800 -- 30 min snapshot retention across /reload
+local CACHE_MAX_ITEMS             = 6000
+local CACHE_VERSION               = 2
+local MAX_CACHED_VARIANTS_PER_ITEM = 15
 
 local scanState = {
     phase = SCAN_STATE_IDLE,
     pendingResults = {},
     retryQueue = {},
-    retryPass = 0,
     retryWaitUntil = 0,
     batchIndex = 0,
     batchPerFrame = 20, -- C_TooltipInfo is data-only and fast
     lastRequestTime = 0,
     pendingBuyItem = nil,
+    buySentTime = 0,
     pendingInspectItem = nil,
+    inspectSentTime = 0,
+    activePurchase = nil,
+    pendingResolveItem = nil,
+    resolveCandidates = {},
+    resolveQueue = {},
+    resolveWaitUntil = 0,
+    resolveSentTime = 0,
+    resolveCount = 0,
+    resolveMaxPerScan = 250,
+    pendingHyperlinkItems = {},
     pendingQuery = nil,
     pendingMore = false,
+    hasReceivedFirstPage = false,
+    moreInFlight = false,
+    replicateTotal = 0,
+    replicateIndex = 0,
+    replicateRetryQueue = {},
+    replicateRetryNext = {},
+    replicateRetryIndex = 1,
+    replicateRetryPass = 0,
+    replicateRetryWaitUntil = 0,
+    replicateGearCount = 0,
+    auctionatorIngestQueue = nil,
+    auctionatorIngestIndex = 0,
+    auctionatorIngestCount = 0,
 }
 
 ---------------------------------------------------------------------------
@@ -111,17 +147,11 @@ local function CleanString(text)
 end
 
 local function ToNumber(str)
-    if AGS.ParseNumber then return AGS.ParseNumber(str, false) end
-    if not str then return 0 end
-    str = string.gsub(str, ",", "")
-    return tonumber(str) or 0
+    return AGS.ParseNumber(str, false)
 end
 
 local function ToFloat(str)
-    if AGS.ParseNumber then return AGS.ParseNumber(str, true) end
-    if not str then return 0 end
-    str = string.gsub(str, ",", ".")
-    return tonumber(str) or 0
+    return AGS.ParseNumber(str, true)
 end
 
 local function AddStat(stats, key, amount)
@@ -951,7 +981,7 @@ local function ResolveStatValue(parsed, statQuery)
     return nil
 end
 
-local function PassesFilter(item, ignoreUpgradesOnly)
+local function PassesBaseFilter(item, ignoreUpgradesOnly)
     local fl = AGS.Filters
 
     -- Gear-only: reject items without an equipment slot
@@ -992,7 +1022,7 @@ local function PassesFilter(item, ignoreUpgradesOnly)
     -- Pawn Upgrades Only filter
     if not ignoreUpgradesOnly and fl.upgradesOnly and (item.pawnUpgrade or 0) <= 0 then return false end
 
-    -- Tooltip-based filters
+    -- Tooltip-based non-stat filters
     local p = item.parsed
     if fl.minArmor > 0 and p.armor < fl.minArmor then return false end
     if fl.maxArmor > 0 and p.armor > fl.maxArmor then return false end
@@ -1010,8 +1040,13 @@ local function PassesFilter(item, ignoreUpgradesOnly)
         if fl.maxDamage > 0 and wMin > fl.maxDamage then return false end
     end
 
+    return true
+end
+
+local function PassesStatFilters(item)
+    local p = item.parsed
     -- Stat filters (canonical + aliases + raw text fallback)
-    for _, statF in ipairs(fl.stats) do
+    for _, statF in ipairs(AGS.Filters.stats) do
         local val = ResolveStatValue(p, statF.name)
         local passedStat = false
         if val then
@@ -1033,6 +1068,10 @@ local function PassesFilter(item, ignoreUpgradesOnly)
     return true
 end
 
+local function PassesFilter(item, ignoreUpgradesOnly)
+    return PassesBaseFilter(item, ignoreUpgradesOnly) and PassesStatFilters(item)
+end
+
 ---------------------------------------------------------------------------
 -- Build Item Record from BrowseResultInfo
 ---------------------------------------------------------------------------
@@ -1050,24 +1089,381 @@ local function BuildUnusableState(parsed, itemSubType, finalReqLevel)
     return u
 end
 
-local function ApplyResolvedItemLink(item, itemLink)
-    if not item or not itemLink or itemLink == "" then return end
-    item.resolvedItemLink = itemLink
-    item.link = itemLink
+---------------------------------------------------------------------------
+-- Persistent Equipment Link Cache (Survives /reload, TTL-pruned)
+---------------------------------------------------------------------------
+local memoryRealmCache = nil
 
-    local newParsed = ParseHyperlinkTooltip(itemLink, item.ilvl)
-    if newParsed and #newParsed.allLines > 0 and not newParsed.isRetrieving then
-        item.parsed = newParsed
-        if newParsed.ilvl and newParsed.ilvl > 0 then
-            item.ilvl = newParsed.ilvl
+local function GetNowEpoch()
+    return (time and time()) or math.floor((GetTime and GetTime()) or 0)
+end
+
+local function IsEquipmentItem(itemID)
+    if not itemID or not C_Item or not C_Item.GetItemInfoInstant then return false end
+    local _, _, _, itemEquipLoc, _, classID = C_Item.GetItemInfoInstant(itemID)
+    if not itemEquipLoc or itemEquipLoc == "" or itemEquipLoc == "INVTYPE_NON_EQUIP" or itemEquipLoc == "INVTYPE_BAG" then
+        return false
+    end
+    local weaponClass = Enum and Enum.ItemClass and Enum.ItemClass.Weapon or 2
+    local armorClass = Enum and Enum.ItemClass and Enum.ItemClass.Armor or 4
+    return classID == weaponClass or classID == armorClass
+end
+
+local function GetRealmCache()
+    local db = _G.ForeverGearScannerCache
+    if type(db) ~= "table" or db.version ~= CACHE_VERSION then
+        db = { version = CACHE_VERSION, realms = {} }
+        _G.ForeverGearScannerCache = db
+    end
+    if type(db.realms) ~= "table" then
+        db.realms = {}
+    end
+    local realmKey = (GetRealmName and GetRealmName()) or "Default"
+    local rc = db.realms[realmKey]
+    if type(rc) ~= "table" then
+        rc = { scanTime = 0, variantCount = 0, items = {} }
+        db.realms[realmKey] = rc
+    end
+    if type(rc.items) ~= "table" then rc.items = {} end
+    memoryRealmCache = rc
+    return rc
+end
+
+local function PruneLinkCache()
+    local rc = GetRealmCache()
+    local now = GetNowEpoch()
+    local validEntries = {}
+    for itemID, bucket in pairs(rc.items) do
+        if type(bucket) == "table" then
+            for link, entry in pairs(bucket) do
+                if type(entry) == "table" and entry.link and entry.updatedAt and (now - entry.updatedAt) <= CACHE_TTL_SECONDS then
+                    table.insert(validEntries, { itemID = itemID, link = link, entry = entry })
+                end
+            end
         end
-        if newParsed.reqLevel and newParsed.reqLevel > 0 then
-            item.reqLevel = newParsed.reqLevel
+    end
+    if #validEntries > CACHE_MAX_ITEMS then
+        table.sort(validEntries, function(a, b)
+            return (a.entry.updatedAt or 0) > (b.entry.updatedAt or 0)
+        end)
+    end
+    local keptTotal = 0
+    local keptItems = {}
+    local limit = math.min(#validEntries, CACHE_MAX_ITEMS)
+    for i = 1, limit do
+        local rec = validEntries[i]
+        local bucket = keptItems[rec.itemID]
+        if not bucket then
+            bucket = {}
+            keptItems[rec.itemID] = bucket
         end
-        item.unusable = BuildUnusableState(newParsed, item.itemSubType, item.reqLevel or 0)
+        bucket[rec.link] = rec.entry
+        keptTotal = keptTotal + 1
+    end
+    rc.items = keptItems
+    rc.variantCount = keptTotal
+    if rc.scanTime and rc.scanTime > 0 and (now - rc.scanTime) > CACHE_TTL_SECONDS then
+        rc.scanTime = 0
+    end
+end
+
+function AGS:ClearLinkCache()
+    local rc = GetRealmCache()
+    rc.scanTime = 0
+    rc.variantCount = 0
+    rc.items = {}
+end
+
+function AGS:GetSnapshotInfo()
+    local rc = memoryRealmCache or GetRealmCache()
+    local now = GetNowEpoch()
+    local scanTime = rc.scanTime or 0
+    if scanTime > 0 and (now - scanTime) > CACHE_TTL_SECONDS then
+        return 0, 0
+    end
+    local count = 0
+    for _, bucket in pairs(rc.items) do
+        if type(bucket) == "table" then
+            for _, entry in pairs(bucket) do
+                if type(entry) == "table" and entry.updatedAt and (now - entry.updatedAt) <= CACHE_TTL_SECONDS then
+                    count = count + 1
+                end
+            end
+        end
+    end
+    rc.variantCount = count
+    return count, scanTime
+end
+
+local function ExtractLinkDisplayName(itemLink)
+    if not itemLink then return nil end
+    return string.match(itemLink, "|h%[(.-)%]|h")
+end
+
+local function ResolveTrueItemLevel(itemLink, fallbackIlvl)
+    if fallbackIlvl and fallbackIlvl > 0 then return fallbackIlvl end
+    if itemLink and C_Item and C_Item.GetItemInfo then
+        local _, _, _, realIlvl = C_Item.GetItemInfo(itemLink)
+        if realIlvl and realIlvl > 0 then return realIlvl end
+    end
+    return 0
+end
+
+local function RecordCachedLink(itemID, itemLink, ilvl, price, nameHint)
+    if not itemID or not itemLink or itemLink == "" or not string.find(itemLink, "|H", 1, true) then
+        return false
+    end
+    if not IsEquipmentItem(itemID) then return false end
+
+    local rc = memoryRealmCache or GetRealmCache()
+    local bucket = rc.items[itemID]
+    if not bucket then
+        bucket = {}
+        rc.items[itemID] = bucket
     end
 
-    local pawnPct, pawnScale, pawnExisting, pawnUpgrades = EvaluatePawnUpgrade(itemLink, item.itemID)
+    local isNew = (bucket[itemLink] == nil)
+    local resolvedIlvl = ResolveTrueItemLevel(itemLink, ilvl)
+    local displayName = ExtractLinkDisplayName(itemLink) or nameHint or ""
+    local existing = bucket[itemLink]
+    local existingPrice = existing and existing.price or 0
+    local bestPrice = existingPrice
+    if price and price > 0 then
+        bestPrice = (existingPrice > 0) and math.min(existingPrice, price) or price
+    end
+
+    bucket[itemLink] = {
+        link = itemLink,
+        name = displayName,
+        ilvl = resolvedIlvl,
+        price = bestPrice,
+        updatedAt = GetNowEpoch(),
+    }
+    if isNew then
+        rc.variantCount = (rc.variantCount or 0) + 1
+        if not AGS.IsFullScanning and not scanState.auctionatorIngestQueue and rc.variantCount > CACHE_MAX_ITEMS + 500 then
+            PruneLinkCache()
+        end
+    end
+    return true
+end
+
+local function LookupCachedVariants(itemID, itemLevel, browseName)
+    local rc = memoryRealmCache or GetRealmCache()
+    local bucket = itemID and rc.items[itemID]
+    if not bucket then return nil end
+
+    local now = GetNowEpoch()
+    local baseItemName = (C_Item and C_Item.GetItemInfo and select(1, C_Item.GetItemInfo(itemID))) or ""
+    local lowerBrowse = browseName and string.lower(browseName) or ""
+    local lowerBase = string.lower(baseItemName)
+    local browseLacksSuffix = (lowerBrowse == "" or lowerBrowse == lowerBase)
+
+    local exactMatches = {}
+    local fallbackMatches = {}
+    for _, entry in pairs(bucket) do
+        if type(entry) == "table" and entry.link and entry.updatedAt and (now - entry.updatedAt) <= CACHE_TTL_SECONDS then
+            local lowerEntry = string.lower(entry.name or "")
+            if lowerBrowse ~= "" and lowerEntry == lowerBrowse then
+                table.insert(exactMatches, entry)
+            elseif browseLacksSuffix then
+                local ilvlOK = (itemLevel or 0) == 0 or (entry.ilvl or 0) == 0 or entry.ilvl == itemLevel
+                if ilvlOK then
+                    table.insert(fallbackMatches, entry)
+                end
+            end
+        end
+    end
+
+    local chosen = (#exactMatches > 0) and exactMatches or fallbackMatches
+    if #chosen == 0 then return nil end
+    if #chosen > 1 then
+        table.sort(chosen, function(a, b)
+            local pA = (a.price and a.price > 0) and a.price or 99999999999
+            local pB = (b.price and b.price > 0) and b.price or 99999999999
+            return pA < pB
+        end)
+        if #chosen > MAX_CACHED_VARIANTS_PER_ITEM then
+            local trimmed = {}
+            for i = 1, MAX_CACHED_VARIANTS_PER_ITEM do
+                trimmed[i] = chosen[i]
+            end
+            chosen = trimmed
+        end
+    end
+    return chosen
+end
+
+---------------------------------------------------------------------------
+-- Localized Random-Enchant Suffix Pre-Filter (Auctionator Forever Pattern)
+---------------------------------------------------------------------------
+local BONUS_ID_STATS = {
+    [12688] = { intellect = true },
+    [12689] = { spirit = true },
+    [12690] = { stamina = true },
+    [12691] = { intellect = true, spirit = true }, -- of the Owl
+    [12720] = { intellect = true, spirit = true }, -- of the Owl (Forever)
+    [12718] = { intellect = true, stamina = true }, -- of the Eagle
+    [12719] = { stamina = true, spirit = true }, -- of the Whale
+    [12721] = { agility = true, stamina = true }, -- of the Monkey
+    [12722] = { strength = true, stamina = true }, -- of the Bear
+    [12723] = { strength = true, intellect = true }, -- of the Gorilla
+    [12724] = { agility = true, intellect = true }, -- of the Falcon
+    [12725] = { strength = true, spirit = true }, -- of the Boar
+    [12726] = { agility = true, spirit = true }, -- of the Wolf
+    [12727] = { strength = true, agility = true }, -- of the Tiger
+    [12728] = { agility = true },
+    [12729] = { intellect = true },
+    [12730] = { spirit = true },
+    [12731] = { stamina = true },
+    [12732] = { strength = true },
+    [12733] = { ["attack power"] = true },
+    [12735] = { healing = true, ["spell power"] = true },
+    [12736] = { defense = true },
+    [12756] = { ["arcane spell damage"] = true, ["spell power"] = true },
+    [12757] = { ["fire spell damage"] = true, ["spell power"] = true },
+    [12758] = { ["frost spell damage"] = true, ["spell power"] = true },
+    [12759] = { ["holy spell damage"] = true, ["spell power"] = true },
+    [12760] = { ["nature spell damage"] = true, ["spell power"] = true },
+    [12761] = { ["shadow spell damage"] = true, ["spell power"] = true },
+    [12963] = { ["arcane resistance"] = true },
+    [12986] = { ["frost resistance"] = true },
+    [12987] = { ["nature resistance"] = true },
+    [12988] = { ["shadow resistance"] = true },
+    [12989] = { ["fire resistance"] = true },
+}
+
+local suffixPoolByName = {}
+local suffixTableReady = false
+local PROBE_ITEM_ID = 10259
+local PROBE_LINK_TMPL = "item:10259::::::::14:1485::1:1:%d:1:28:5239:::::"
+
+local function BuildSuffixLookupTable()
+    if suffixTableReady then return true end
+    if not C_Item then return false end
+    local getName = C_Item.GetItemNameByID or C_Item.GetItemInfo
+    if not getName then return false end
+
+    local baseName = getName(PROBE_ITEM_ID)
+    if not baseName or baseName == "" then
+        if C_Item.RequestLoadItemDataByID then
+            C_Item.RequestLoadItemDataByID(PROBE_ITEM_ID)
+        end
+        return false
+    end
+
+    local prefix = baseName .. " "
+    local prefixLen = string.len(prefix)
+    local populated = false
+    for bonusID, statPool in pairs(BONUS_ID_STATS) do
+        local bonusName = getName(string.format(PROBE_LINK_TMPL, bonusID))
+        if bonusName and bonusName ~= "" and bonusName ~= baseName then
+            local suffix = nil
+            if string.sub(bonusName, 1, prefixLen) == prefix then
+                suffix = string.sub(bonusName, prefixLen + 1)
+            end
+            if suffix and suffix ~= "" then
+                suffixPoolByName[string.lower(suffix)] = statPool
+                populated = true
+            end
+        end
+    end
+    if populated then
+        suffixTableReady = true
+    end
+    return populated
+end
+
+local function SuffixMightMatchStats(itemName, statFilters)
+    if not itemName or itemName == "" or not statFilters or #statFilters == 0 then
+        return true
+    end
+    if not suffixTableReady then
+        BuildSuffixLookupTable()
+    end
+    if not suffixTableReady then return true end
+
+    local lowerName = string.lower(itemName)
+    local matchedPool = nil
+    local matchedLen = 0
+    for suffixLower, pool in pairs(suffixPoolByName) do
+        local sLen = string.len(suffixLower)
+        if sLen > matchedLen and string.len(lowerName) > sLen + 1 and string.sub(lowerName, -sLen) == suffixLower then
+            matchedPool = pool
+            matchedLen = sLen
+        end
+    end
+    if not matchedPool then
+        return true -- Unmapped/hybrid suffix or base name: never exclude blindly
+    end
+
+    for _, sf in ipairs(statFilters) do
+        local canon = CanonicalizeStatName(sf.name)
+        if not matchedPool[canon] then
+            return false
+        end
+    end
+    return true
+end
+AGS.SuffixMightMatchStats = SuffixMightMatchStats
+
+local function NeedsStatsInspect(item)
+    if not item or not item.itemKey or item.resolvedItemLink then return false end
+    local p = item.parsed
+    if p and p.hasRandomEnchant then return true end
+    local missingStats = not p or (next(p.stats) == nil and #p.effects == 0)
+    if missingStats and ((item.itemKey.itemSuffix and item.itemKey.itemSuffix ~= 0) or (item.quality or 0) >= 2) then
+        return true
+    end
+    return false
+end
+AGS.NeedsStatsInspect = NeedsStatsInspect
+
+local function ListContains(list, target)
+    for _, v in ipairs(list) do
+        if v == target then return true end
+    end
+    return false
+end
+
+local function QueuePendingHyperlink(item, itemLink)
+    if not item or not itemLink or itemLink == "" then return end
+    item.pendingHyperlink = itemLink
+    item._hyperlinkRetries = (item._hyperlinkRetries or 0) + 1
+    if C_Item and C_Item.RequestLoadItemDataByID and item.itemID then
+        C_Item.RequestLoadItemDataByID(item.itemID)
+    end
+    if not ListContains(scanState.pendingHyperlinkItems, item) then
+        table.insert(scanState.pendingHyperlinkItems, item)
+    end
+end
+
+local function RepairHyperlinkName(itemLink, fallbackName)
+    if not itemLink or itemLink == "" then return itemLink end
+    local label = ExtractLinkDisplayName(itemLink)
+    if label and label ~= "" then
+        return itemLink
+    end
+    local chosen = (fallbackName and fallbackName ~= "") and fallbackName or nil
+    if not chosen and C_Item and C_Item.GetItemInfo then
+        local infoName, fullLink = C_Item.GetItemInfo(itemLink)
+        local fullLabel = fullLink and ExtractLinkDisplayName(fullLink) or nil
+        if fullLabel and fullLabel ~= "" then
+            chosen = fullLabel
+        elseif infoName and infoName ~= "" then
+            chosen = infoName
+        end
+    end
+    if chosen and chosen ~= "" then
+        local safeName = string.gsub(chosen, "%%", "%%%%")
+        return (string.gsub(itemLink, "|h%[.-%]|h", "|h[" .. safeName .. "]|h", 1))
+    end
+    return itemLink
+end
+
+local function ApplyPawnUpgrade(item, linkOrKey)
+    if not item or item.pawnUpgrades then return end
+    local pawnPct, pawnScale, pawnExisting, pawnUpgrades = EvaluatePawnUpgrade(linkOrKey, item.itemID)
     if pawnUpgrades then
         item.pawnUpgrade = pawnPct
         item.pawnScale = pawnScale
@@ -1076,10 +1472,93 @@ local function ApplyResolvedItemLink(item, itemLink)
     end
 end
 
+local function ApplyResolvedItemLink(item, itemLink, skipCacheRecord, skipPawn)
+    if not item or not itemLink or itemLink == "" then return false end
+
+    local newParsed = ParseHyperlinkTooltip(itemLink, item.ilvl)
+    if not newParsed or #newParsed.allLines == 0 or newParsed.isRetrieving then
+        QueuePendingHyperlink(item, itemLink)
+        return false
+    end
+
+    local titleFromTip = newParsed.allLines[1]
+    local fallbackName = (titleFromTip and titleFromTip ~= "" and titleFromTip) or item.name
+    itemLink = RepairHyperlinkName(itemLink, fallbackName)
+
+    item.pendingHyperlink = nil
+    item._hyperlinkRetries = nil
+    item.resolvedItemLink = itemLink
+    item.link = itemLink
+
+    local linkName = ExtractLinkDisplayName(itemLink)
+    if linkName and linkName ~= "" then
+        item.name = linkName
+    elseif fallbackName and fallbackName ~= "" then
+        item.name = fallbackName
+    end
+
+    item.parsed = newParsed
+    if newParsed.ilvl and newParsed.ilvl > 0 then
+        item.ilvl = newParsed.ilvl
+    end
+    if newParsed.reqLevel and newParsed.reqLevel > 0 then
+        item.reqLevel = newParsed.reqLevel
+    end
+    item.unusable = BuildUnusableState(newParsed, item.itemSubType, item.reqLevel or 0)
+
+    if not skipPawn then
+        item.pawnUpgrades = nil
+        ApplyPawnUpgrade(item, itemLink)
+    end
+
+    if not skipCacheRecord then
+        RecordCachedLink(item.itemID, itemLink, item.ilvl, item.buyoutPrice, item.name)
+    end
+    return true
+end
+
+local function OnItemResolved(item)
+    if item._deferredCandidate then
+        item._deferredCandidate = nil
+        if PassesFilter(item, true) then
+            if not ListContains(AGS.RawResults, item) then
+                table.insert(AGS.RawResults, item)
+            end
+            if (not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0) and not ListContains(AGS.Results, item) then
+                table.insert(AGS.Results, item)
+            end
+            AGS:SortResults()
+        end
+    elseif AGS.Filters.upgradesOnly then
+        AGS:RebuildResults()
+    elseif AGS.SortKey ~= "buyout" then
+        AGS:SortResults()
+    elseif AGS.UI and AGS.UI.UpdateResults then
+        AGS.UI:UpdateResults()
+    end
+
+    if AGS.UI and AGS.UI.RefreshTooltipForItem then
+        AGS.UI:RefreshTooltipForItem(item)
+    end
+end
+
+local function CanUsePawnFastPath()
+    local fl = AGS.Filters
+    return fl.upgradesOnly and AGS:HasPawn()
+        and #fl.stats == 0
+        and (fl.minArmor or 0) == 0 and (fl.maxArmor or 0) == 0
+        and (fl.minDamage or 0) == 0 and (fl.maxDamage or 0) == 0
+        and (fl.minDPS or 0) == 0 and (fl.maxDPS or 0) == 0
+        and (fl.minSpeed or 0) == 0 and (fl.maxSpeed or 0) == 0
+end
+
 local function BuildBrowseItem(browseResult)
     local itemKey = browseResult.itemKey
     if not itemKey or not itemKey.itemID then return nil end
-    if (browseResult.minPrice or 0) <= 0 then return nil end
+    local minPrice = browseResult.minPrice or 0
+    if minPrice <= 0 then return nil end
+    local fl = AGS.Filters
+    if fl.maxBuyout > 0 and minPrice > fl.maxBuyout then return nil end
 
     local _, itemType, itemSubType, itemEquipLoc, icon, classID, subClassID = C_Item.GetItemInfoInstant(itemKey.itemID)
     if not itemEquipLoc or itemEquipLoc == "" then return nil end
@@ -1087,24 +1566,75 @@ local function BuildBrowseItem(browseResult)
     local keyInfo = C_AuctionHouse.GetItemKeyInfo(itemKey)
     local itemName, itemLink, itemQuality, itemLevel, itemMinLevel = C_Item.GetItemInfo(itemKey.itemID)
     local isCached = not C_Item.IsItemDataCachedByID or C_Item.IsItemDataCachedByID(itemKey.itemID)
+    if not isCached then
+        if C_Item.RequestLoadItemDataByID then
+            C_Item.RequestLoadItemDataByID(itemKey.itemID)
+        end
+        return false
+    end
+
+    local quality = (keyInfo and keyInfo.quality) or itemQuality or 1
+    if fl.qualityIndex and fl.qualityIndex > 0 and quality < (fl.qualityIndex - 1) then
+        return nil
+    end
+
+    local name = (keyInfo and keyInfo.itemName) or itemName
+    local getSampleLink = C_AuctionHouse and C_AuctionHouse["GetItemKeySampleLink"]
+    local sampleLink = getSampleLink and getSampleLink(itemKey) or nil
+    local ilvl0 = (itemKey.itemLevel and itemKey.itemLevel > 0 and itemKey.itemLevel) or itemLevel or 0
+
+    if CanUsePawnFastPath() then
+        local cachedVars = LookupCachedVariants(itemKey.itemID, ilvl0, name)
+        if cachedVars and #cachedVars > 0 then
+            local anyUp = false
+            for _, v in ipairs(cachedVars) do
+                if select(4, EvaluatePawnUpgrade(v.link, itemKey.itemID)) then
+                    anyUp = true
+                    break
+                end
+            end
+            if not anyUp then return nil end
+        elseif sampleLink and sampleLink ~= "" then
+            if not select(4, EvaluatePawnUpgrade(sampleLink, itemKey.itemID)) then
+                return nil
+            end
+        elseif (itemKey.itemSuffix or 0) == 0 and quality < 2 and itemLink then
+            if not select(4, EvaluatePawnUpgrade(itemLink, itemKey.itemID)) then
+                return nil
+            end
+        end
+    end
 
     local parsed = ParseItemKeyTooltip(itemKey)
     local link = parsed.itemLink or itemLink
-    local name = (keyInfo and keyInfo.itemName) or itemName
-    if not name or not isCached or parsed.isRetrieving or #parsed.allLines == 0 then
+    if itemKey.itemSuffix and itemKey.itemSuffix ~= 0 and parsed.allLines[1] and parsed.allLines[1] ~= "" then
+        if not name or #parsed.allLines[1] > #name then
+            name = parsed.allLines[1]
+        end
+    end
+    if not name or parsed.isRetrieving or #parsed.allLines == 0 then
         if C_Item.RequestLoadItemDataByID then
             C_Item.RequestLoadItemDataByID(itemKey.itemID)
         end
         return false -- signals item info not cached yet
     end
 
-    local quality = (keyInfo and keyInfo.quality) or itemQuality or 1
     local finalIlvl = (itemKey.itemLevel and itemKey.itemLevel > 0 and itemKey.itemLevel)
         or (parsed.ilvl > 0 and parsed.ilvl)
         or itemLevel or 0
     local finalReqLevel = (parsed.reqLevel > 0 and parsed.reqLevel) or itemMinLevel or 0
 
-    local pawnPct, pawnScale, pawnExisting, pawnUpgrades = EvaluatePawnUpgrade(link, itemKey.itemID)
+    -- Forever 16001 native API: GetItemKeySampleLink returns an auction's real rolled itemLink
+    -- ("of the Owl", "of the Tiger", etc.) directly from the browse row when fetched via GetItemKeyInfo.
+    if (not sampleLink or sampleLink == "") and getSampleLink then
+        local needsSample = parsed.hasRandomEnchant
+            or (next(parsed.stats) == nil and #parsed.effects == 0 and (quality >= 2 or (itemKey.itemSuffix or 0) ~= 0))
+        if needsSample and not LookupCachedVariants(itemKey.itemID, finalIlvl, name) and (browseResult._sampleTries or 0) < 2 then
+            browseResult._sampleTries = (browseResult._sampleTries or 0) + 1
+            return false -- wait briefly for ITEM_KEY_ITEM_INFO_RECEIVED sample link
+        end
+    end
+
     local u = BuildUnusableState(parsed, itemSubType, finalReqLevel)
 
     return {
@@ -1112,6 +1642,7 @@ local function BuildBrowseItem(browseResult)
         itemID = itemKey.itemID,
         name = name,
         link = link or name,
+        sampleLink = (sampleLink and sampleLink ~= "") and sampleLink or nil,
         texture = (keyInfo and keyInfo.iconFileID) or icon,
         quality = quality,
         ilvl = finalIlvl,
@@ -1121,13 +1652,9 @@ local function BuildBrowseItem(browseResult)
         itemSubType = itemSubType or "",
         classID = classID,
         subClassID = subClassID,
-        buyoutPrice = browseResult.minPrice or 0,
-        minBid = browseResult.minPrice or 0,
+        buyoutPrice = minPrice,
+        minBid = minPrice,
         totalQuantity = browseResult.totalQuantity or 1,
-        pawnUpgrade = pawnPct,
-        pawnScale = pawnScale,
-        pawnExisting = pawnExisting,
-        pawnUpgrades = pawnUpgrades,
         unusable = u,
         parsed = parsed,
     }
@@ -1274,8 +1801,10 @@ local function DispatchBrowseOrWait(query)
         scanState.pendingMore = false
         scanState.phase = SCAN_STATE_BROWSING
         if query then
+            scanState.moreInFlight = false
             C_AuctionHouse.SendBrowseQuery(query)
         else
+            scanState.moreInFlight = true
             C_AuctionHouse.RequestMoreBrowseResults()
         end
     else
@@ -1291,6 +1820,76 @@ local function DispatchBrowseOrWait(query)
     end
 end
 
+local function TryPipelineMoreBrowseResults()
+    if not AGS.IsScanning or scanState.moreInFlight or scanState.pendingMore then return end
+    if not C_AuctionHouse or not C_AuctionHouse.HasFullBrowseResults or C_AuctionHouse.HasFullBrowseResults() then return end
+    if IsAHReady() then
+        scanState.moreInFlight = true
+        scanState.lastRequestTime = GetTime()
+        C_AuctionHouse.RequestMoreBrowseResults()
+    else
+        scanState.pendingMore = true
+    end
+end
+
+local function ResetResolveState()
+    scanState.pendingResolveItem = nil
+    scanState.resolveCandidates = {}
+    scanState.resolveQueue = {}
+    scanState.resolveWaitUntil = 0
+    scanState.resolveSentTime = 0
+    scanState.resolveCount = 0
+    scanState.pendingHyperlinkItems = {}
+end
+
+local function ResetScanState()
+    AGS.IsScanning = false
+    AGS.IsFullScanning = false
+    scanState.phase = SCAN_STATE_IDLE
+    scanState.pendingResults = {}
+    scanState.retryQueue = {}
+    scanState.retryWaitUntil = 0
+    scanState.batchIndex = 0
+    scanState.pendingQuery = nil
+    scanState.pendingMore = false
+    scanState.hasReceivedFirstPage = false
+    scanState.moreInFlight = false
+    scanState.pendingBuyItem = nil
+    scanState.buySentTime = 0
+    scanState.pendingInspectItem = nil
+    scanState.inspectSentTime = 0
+    scanState.activePurchase = nil
+    scanState.replicateTotal = 0
+    scanState.replicateIndex = 0
+    scanState.replicateRetryQueue = {}
+    scanState.replicateRetryNext = {}
+    scanState.replicateRetryIndex = 1
+    scanState.replicateRetryPass = 0
+    scanState.replicateRetryWaitUntil = 0
+    scanState.replicateGearCount = 0
+    ResetResolveState()
+end
+
+function AGS:StartFullScan()
+    if not C_AuctionHouse or not C_AuctionHouse.ReplicateItems then
+        if self.UI then self.UI:SetStatus(L.STATUS_AH_UNAVAILABLE or "Auction House API unavailable.") end
+        return false
+    end
+    if self.IsFullScanning then return false end
+
+    ResetScanState()
+    self.IsFullScanning = true
+    scanState.phase = SCAN_STATE_REPLICATE_WAIT
+    scanState.lastRequestTime = GetTime()
+    scanState.replicateGearCount = 0
+
+    if self.UI and self.UI.SetStatus then
+        self.UI:SetStatus(L.STATUS_FULL_SCAN_WAIT or "Waiting for Auction House full item list...")
+    end
+    C_AuctionHouse.ReplicateItems()
+    return true
+end
+
 function AGS:StartSearch()
     if not C_AuctionHouse or not C_AuctionHouse.SendBrowseQuery then
         if self.UI then self.UI:SetStatus(L.STATUS_AH_UNAVAILABLE or "Auction House API unavailable.") end
@@ -1299,14 +1898,8 @@ function AGS:StartSearch()
 
     self.Results = {}
     self.RawResults = {}
+    ResetScanState()
     self.IsScanning = true
-    scanState.pendingResults = {}
-    scanState.retryQueue = {}
-    scanState.retryPass = 0
-    scanState.retryWaitUntil = 0
-    scanState.batchIndex = 0
-    scanState.pendingBuyItem = nil
-    scanState.pendingInspectItem = nil
     scanState.lastQuery = nil
 
     if self.UI and self.UI.UpdateResults then
@@ -1322,10 +1915,16 @@ function AGS:StartSearch()
         table.insert(ahFilters, Enum.AuctionHouseFilter.UsableOnly)
     end
     if Enum.AuctionHouseFilter and Enum.AuctionHouseFilter.PoorQuality then
-        -- Send full [Poor..Artifact] range when "Any" is chosen, matching TSM's working Forever query builder
-        local minQ = (fl.qualityIndex and fl.qualityIndex > 0)
-            and ((fl.qualityIndex - 1) + Enum.AuctionHouseFilter.PoorQuality)
-            or Enum.AuctionHouseFilter.PoorQuality
+        local minQ
+        if fl.qualityIndex and fl.qualityIndex > 0 then
+            minQ = (fl.qualityIndex - 1) + Enum.AuctionHouseFilter.PoorQuality
+        elseif fl.upgradesOnly and self:HasPawn() then
+            -- Grey items have zero combat stats and cannot be Pawn upgrades
+            minQ = Enum.AuctionHouseFilter.CommonQuality or (Enum.AuctionHouseFilter.PoorQuality + 1)
+        else
+            -- Send full [Poor..Artifact] range when "Any" is chosen, matching TSM's working Forever query builder
+            minQ = Enum.AuctionHouseFilter.PoorQuality
+        end
         local maxQ = Enum.AuctionHouseFilter.ArtifactQuality or (Enum.AuctionHouseFilter.PoorQuality + 6)
         for q = minQ, maxQ do
             table.insert(ahFilters, q)
@@ -1358,18 +1957,37 @@ local function ItemKeysMatch(a, b)
     return true
 end
 
+local function SendPriceSearchQuery(itemKey)
+    C_AuctionHouse.SendSearchQuery(itemKey, {
+        { sortOrder = Enum.AuctionHouseSortOrder.Price, reverseSort = false }
+    }, false)
+end
+
 function AGS:InspectItem(item)
-    if not item or not item.itemKey or item.resolvedItemLink or item.inspectQueried then return false end
-    if self.IsScanning or scanState.pendingBuyItem then return false end
+    if not item or not item.itemKey or item.resolvedItemLink then return false end
+    if self.IsScanning or self.IsFullScanning or scanState.pendingBuyItem then return false end
     if not C_AuctionHouse or not C_AuctionHouse.SendSearchQuery then return false end
     if AuctionHouseFrame and AuctionHouseFrame.IsShown and not AuctionHouseFrame:IsShown() then return false end
-    if not IsAHReady() then return false end
+
+    if scanState.pendingResolveItem == item or scanState.pendingInspectItem == item then
+        return true
+    end
+    if scanState.pendingResolveItem or scanState.pendingInspectItem or not IsAHReady() then
+        for i = #scanState.resolveQueue, 1, -1 do
+            if scanState.resolveQueue[i] == item then
+                table.remove(scanState.resolveQueue, i)
+            end
+        end
+        item.inspectQueried = false
+        table.insert(scanState.resolveQueue, 1, item)
+        return true
+    end
+    if item.inspectQueried then return false end
 
     item.inspectQueried = true
     scanState.pendingInspectItem = item
-    C_AuctionHouse.SendSearchQuery(item.itemKey, {
-        { sortOrder = Enum.AuctionHouseSortOrder.Price, reverseSort = false }
-    }, false)
+    scanState.inspectSentTime = GetTime()
+    SendPriceSearchQuery(item.itemKey)
     return true
 end
 
@@ -1386,9 +2004,10 @@ function AGS:QuickBuyOrInspect(item)
         local amount = item.readyBuyoutAmount
         item.readyAuctionID = nil
         item.readyBuyoutAmount = nil
+        scanState.activePurchase = { auctionID = auctionID, amount = amount, item = item, time = GetTime() }
         C_AuctionHouse.PlaceBid(auctionID, amount)
         if self.UI then
-            self.UI:SetStatus(string.format(L.STATUS_PURCHASED or "Purchased %s for %s!", item.link or item.name, GetMoneyString(amount, true)))
+            self.UI:SetStatus(string.format(L.STATUS_BUYOUT_SENDING or "Sending buyout for %s (%s)...", item.link or item.name, GetMoneyString(amount, true)))
             if self.UI.UpdateResults then self.UI:UpdateResults() end
         end
         return
@@ -1396,84 +2015,508 @@ function AGS:QuickBuyOrInspect(item)
 
     -- Click 1: Fetch cheapest exact listing to resolve auctionID & buyoutAmount
     scanState.pendingBuyItem = item
-    C_AuctionHouse.SendSearchQuery(item.itemKey, {
-        { sortOrder = Enum.AuctionHouseSortOrder.Price, reverseSort = false }
-    }, false)
+    scanState.buySentTime = GetTime()
+    SendPriceSearchQuery(item.itemKey)
     if self.UI then
         self.UI:SetStatus(string.format(L.STATUS_FETCHING_CHEAPEST or "Fetching cheapest listing for %s...", item.link or item.name))
     end
 end
 
 ---------------------------------------------------------------------------
--- Batched Processing OnUpdate
+-- Background Auto-Resolution & Batched Processing OnUpdate
 ---------------------------------------------------------------------------
+local function UpdateResolveStatus()
+    if AGS.IsScanning or scanState.pendingBuyItem or not AGS.UI or not AGS.UI.SetStatus then return end
+    local remaining = #scanState.resolveQueue + (scanState.pendingResolveItem and 1 or 0)
+    if remaining > 0 then
+        AGS.UI:SetStatus(string.format(L.STATUS_RESOLVING or "Found %d matches - resolving %d item stats...", #AGS.Results, remaining))
+    else
+        AGS.UI:SetStatus(string.format(L.STATUS_COMPLETE or "Scan complete. Found %d matching gear items.", #AGS.Results))
+    end
+end
+
+local function QueueResolveCandidate(item, priority)
+    if not item or item._resolveQueued then return end
+    item._resolveQueued = true
+    item._resolvePriority = priority
+    table.insert(scanState.resolveCandidates, item)
+end
+
+local function StartResolveQueue()
+    local candidates = scanState.resolveCandidates
+    scanState.resolveCandidates = {}
+    if #candidates == 0 then
+        UpdateResolveStatus()
+        return
+    end
+
+    local inResults = {}
+    for _, it in ipairs(AGS.Results) do
+        inResults[it] = true
+    end
+
+    table.sort(candidates, function(a, b)
+        local rankA = (a._resolvePriority == 1 and inResults[a]) and 1 or ((a._resolvePriority == 1) and 2 or 3)
+        local rankB = (b._resolvePriority == 1 and inResults[b]) and 1 or ((b._resolvePriority == 1) and 2 or 3)
+        if rankA ~= rankB then return rankA < rankB end
+        return (a.buyoutPrice or 0) < (b.buyoutPrice or 0)
+    end)
+
+    scanState.resolveQueue = {}
+    local limit = math.min(#candidates, scanState.resolveMaxPerScan or 45)
+    for i = 1, limit do
+        local it = candidates[i]
+        if it and not it.resolvedItemLink and not it.inspectFailed and not it.inspectQueried then
+            table.insert(scanState.resolveQueue, it)
+        end
+    end
+
+    scanState.resolveWaitUntil = GetTime() + 0.15
+    UpdateResolveStatus()
+end
+
+local function FinishBrowseScan()
+    AGS.IsScanning = false
+    scanState.phase = SCAN_STATE_IDLE
+    AGS:SortResults()
+    StartResolveQueue()
+end
+
+local function ProcessPendingHyperlinks(now)
+    if #scanState.pendingHyperlinkItems == 0 then return end
+    for i = #scanState.pendingHyperlinkItems, 1, -1 do
+        local item = scanState.pendingHyperlinkItems[i]
+        if not item or item.resolvedItemLink or not item.pendingHyperlink then
+            table.remove(scanState.pendingHyperlinkItems, i)
+        elseif (item._nextHyperlinkRetry or 0) <= now then
+            if ApplyResolvedItemLink(item, item.pendingHyperlink) then
+                table.remove(scanState.pendingHyperlinkItems, i)
+                OnItemResolved(item)
+            elseif (item._hyperlinkRetries or 0) >= 8 then
+                table.remove(scanState.pendingHyperlinkItems, i)
+                item.pendingHyperlink = nil
+                item.inspectFailed = true
+            else
+                item._hyperlinkRetries = (item._hyperlinkRetries or 0) + 1
+                item._nextHyperlinkRetry = now + 0.18
+            end
+        end
+    end
+end
+
+local function ProcessResolveQueue(now)
+    if AGS.IsScanning or AGS.IsFullScanning then return end
+    if AuctionHouseFrame and AuctionHouseFrame.IsShown and not AuctionHouseFrame:IsShown() then
+        if #scanState.resolveQueue > 0 or scanState.pendingResolveItem
+            or scanState.pendingBuyItem or scanState.pendingInspectItem or scanState.activePurchase then
+            scanState.pendingBuyItem = nil
+            scanState.buySentTime = 0
+            scanState.pendingInspectItem = nil
+            scanState.inspectSentTime = 0
+            scanState.activePurchase = nil
+            ResetResolveState()
+        end
+        return
+    end
+
+    if scanState.activePurchase and scanState.activePurchase.time > 0 and (now - scanState.activePurchase.time) > 4.0 then
+        scanState.activePurchase = nil
+    end
+
+    if scanState.pendingBuyItem and scanState.buySentTime > 0 and (now - scanState.buySentTime) > 2.5 then
+        local timedOutBuy = scanState.pendingBuyItem
+        scanState.pendingBuyItem = nil
+        scanState.buySentTime = 0
+        if AGS.UI then
+            AGS.UI:SetStatus(string.format(L.STATUS_NO_BUYOUT or "No active buyout listing found for %s.", timedOutBuy.link or timedOutBuy.name))
+        end
+    end
+
+    if scanState.pendingInspectItem and scanState.inspectSentTime > 0 and (now - scanState.inspectSentTime) > 2.5 then
+        scanState.pendingInspectItem.inspectFailed = true
+        scanState.pendingInspectItem = nil
+        scanState.inspectSentTime = 0
+    end
+
+    if scanState.pendingBuyItem or scanState.pendingInspectItem then return end
+
+    if scanState.pendingResolveItem then
+        if now - scanState.resolveSentTime > 2.5 then
+            scanState.pendingResolveItem.inspectFailed = true
+            scanState.pendingResolveItem = nil
+            scanState.resolveWaitUntil = now + 0.12
+            UpdateResolveStatus()
+        end
+        return
+    end
+
+    if #scanState.resolveQueue == 0 then return end
+    if now < scanState.resolveWaitUntil or not IsAHReady() then return end
+
+    while #scanState.resolveQueue > 0 do
+        local nextItem = table.remove(scanState.resolveQueue, 1)
+        if nextItem and not nextItem.resolvedItemLink and not nextItem.inspectFailed
+            and not nextItem.inspectQueried and not nextItem.pendingHyperlink then
+            if not C_AuctionHouse or not C_AuctionHouse.SendSearchQuery then
+                scanState.resolveQueue = {}
+                break
+            end
+            nextItem.inspectQueried = true
+            scanState.pendingResolveItem = nextItem
+            scanState.resolveSentTime = now
+            scanState.resolveCount = scanState.resolveCount + 1
+            SendPriceSearchQuery(nextItem.itemKey)
+            UpdateResolveStatus()
+            return
+        end
+    end
+    UpdateResolveStatus()
+end
+
+local function CloneItemForVariant(baseItem, variant)
+    local clone = {}
+    for k, v in pairs(baseItem) do
+        clone[k] = v
+    end
+    clone.parsed = baseItem.parsed
+    clone.unusable = baseItem.unusable
+    if variant.price and variant.price > (clone.buyoutPrice or 0) then
+        clone.buyoutPrice = variant.price
+    end
+    clone.resolvedItemLink = nil
+    clone.link = variant.link
+    if variant.name and variant.name ~= "" then
+        clone.name = variant.name
+    end
+    return clone
+end
+
+local function EnqueueResolvedOrInspectable(item)
+    if PassesBaseFilter(item, true) then
+        if PassesStatFilters(item) then
+            ApplyPawnUpgrade(item, item.resolvedItemLink or item.sampleLink or item.link)
+            table.insert(AGS.RawResults, item)
+            if not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0 then
+                table.insert(AGS.Results, item)
+            end
+            if NeedsStatsInspect(item) then
+                QueueResolveCandidate(item, 1)
+            end
+        elseif NeedsStatsInspect(item) and #AGS.Filters.stats > 0
+            and SuffixMightMatchStats(item.name, AGS.Filters.stats) then
+            item._deferredCandidate = true
+            QueueResolveCandidate(item, 2)
+        end
+    end
+end
+
+local function ProcessBrowseItemWithCache(item)
+    local pawnFast = CanUsePawnFastPath()
+    local variants = LookupCachedVariants(item.itemID, item.ilvl, item.name)
+    if not variants or #variants == 0 then
+        if item.sampleLink and item.sampleLink ~= "" then
+            if pawnFast then
+                ApplyPawnUpgrade(item, item.sampleLink)
+                if (item.pawnUpgrade or 0) <= 0 then return end
+            end
+            ApplyResolvedItemLink(item, item.sampleLink, false, true)
+        end
+        EnqueueResolvedOrInspectable(item)
+        return
+    end
+
+    local fl = AGS.Filters
+    local isSingle = (#variants == 1)
+    for _, v in ipairs(variants) do
+        local vPrice = (not isSingle and v.price and v.price > (item.buyoutPrice or 0)) and v.price or (item.buyoutPrice or 0)
+        local priceOK = (not fl.maxBuyout or fl.maxBuyout <= 0 or vPrice <= fl.maxBuyout)
+        local statOK = (#fl.stats == 0 or not v.name or v.name == "" or SuffixMightMatchStats(v.name, fl.stats))
+        if priceOK and statOK then
+            local pPct, pScale, pExisting, pUpgrades
+            if pawnFast then
+                pPct, pScale, pExisting, pUpgrades = EvaluatePawnUpgrade(v.link, item.itemID)
+            end
+            if not pawnFast or (pUpgrades and (pPct or 0) > 0) then
+                local target = isSingle and item or CloneItemForVariant(item, v)
+                if pUpgrades then
+                    target.pawnUpgrade = pPct
+                    target.pawnScale = pScale
+                    target.pawnExisting = pExisting
+                    target.pawnUpgrades = pUpgrades
+                end
+                ApplyResolvedItemLink(target, v.link, true, true)
+                EnqueueResolvedOrInspectable(target)
+            end
+        end
+    end
+end
+
+local function FinishFullReplicateScan()
+    if memoryRealmCache and (memoryRealmCache.variantCount or 0) > CACHE_MAX_ITEMS then
+        PruneLinkCache()
+    end
+    local rc = memoryRealmCache or GetRealmCache()
+    rc.scanTime = GetNowEpoch()
+    local cachedTotal = AGS:GetSnapshotInfo()
+    local added = scanState.replicateGearCount or 0
+    AGS.IsFullScanning = false
+    scanState.phase = SCAN_STATE_IDLE
+    scanState.replicateRetryQueue = {}
+    if AGS.UI and AGS.UI.SetStatus and not AGS.IsScanning then
+        AGS.UI:SetStatus(string.format(L.STATUS_FULL_SCAN_DONE or "Full gear scan ready (%d items cached, %d total). Click Search AH.", added, cachedTotal))
+    end
+end
+
+local function ProcessReplicateIndices(now)
+    if scanState.replicateTotal <= 0 then
+        FinishFullReplicateScan()
+        return
+    end
+
+    local getInfo = C_AuctionHouse and C_AuctionHouse.GetReplicateItemInfo
+    local getLink = C_AuctionHouse and C_AuctionHouse.GetReplicateItemLink
+    if not getInfo or not getLink then
+        FinishFullReplicateScan()
+        return
+    end
+
+    -- Phase A: Scan primary replicate index range (500/frame, skipping non-equipment instantly)
+    if scanState.replicateIndex < scanState.replicateTotal then
+        local startIdx = scanState.replicateIndex
+        local endIdx = math.min(startIdx + 499, scanState.replicateTotal - 1)
+        for idx = startIdx, endIdx do
+            local info = { getInfo(idx) }
+            local itemID = info[17]
+            if itemID and IsEquipmentItem(itemID) then
+                local link = getLink(idx)
+                local hasAll = info[18]
+                local buyout = info[10] or 0
+                if link and link ~= "" and hasAll ~= false then
+                    if RecordCachedLink(itemID, link, 0, buyout, info[1]) then
+                        scanState.replicateGearCount = scanState.replicateGearCount + 1
+                    end
+                else
+                    if C_Item and C_Item.RequestLoadItemDataByID then
+                        C_Item.RequestLoadItemDataByID(itemID)
+                    end
+                    table.insert(scanState.replicateRetryQueue, { idx = idx, itemID = itemID, ilvl = 0, buyout = buyout, name = info[1] })
+                end
+            end
+        end
+        scanState.replicateIndex = endIdx + 1
+        if AGS.UI and AGS.UI.SetStatus then
+            local pct = math.min(99, math.floor((scanState.replicateIndex / math.max(1, scanState.replicateTotal)) * 100))
+            local tmpl = L.STATUS_FULL_SCAN_PROCESS or "Caching equipment... (%d / %d, %d gear)"
+            AGS.UI:SetStatus(string.format("%d%% – " .. tmpl, pct, scanState.replicateIndex, scanState.replicateTotal, scanState.replicateGearCount))
+        end
+        if scanState.replicateIndex >= scanState.replicateTotal and #scanState.replicateRetryQueue > 0 then
+            scanState.replicateRetryWaitUntil = now + 0.25
+        elseif scanState.replicateIndex >= scanState.replicateTotal then
+            FinishFullReplicateScan()
+        end
+        return
+    end
+
+    -- Phase B: Retry uncached equipment links across timed, frame-sliced passes
+    local retryQueue = scanState.replicateRetryQueue
+    if #retryQueue > 0 and scanState.replicateRetryPass < 4 then
+        if now < scanState.replicateRetryWaitUntil then return end
+        local startIdx = scanState.replicateRetryIndex or 1
+        if startIdx == 1 then
+            scanState.replicateRetryNext = {}
+            if AGS.UI and AGS.UI.SetStatus then
+                local tmpl = L.STATUS_FULL_SCAN_PROCESS or "Caching equipment... (%d / %d, %d gear)"
+                AGS.UI:SetStatus(string.format("99%% – " .. tmpl, scanState.replicateTotal, scanState.replicateTotal, scanState.replicateGearCount))
+            end
+        end
+        local remaining = scanState.replicateRetryNext
+        local endIdx = math.min(startIdx + 499, #retryQueue)
+        for i = startIdx, endIdx do
+            local entry = retryQueue[i]
+            local info = { getInfo(entry.idx) }
+            local link = getLink(entry.idx)
+            if link and link ~= "" and info[18] ~= false then
+                if RecordCachedLink(entry.itemID, link, entry.ilvl, entry.buyout, entry.name) then
+                    scanState.replicateGearCount = scanState.replicateGearCount + 1
+                end
+            else
+                table.insert(remaining, entry)
+            end
+        end
+        if endIdx < #retryQueue then
+            scanState.replicateRetryIndex = endIdx + 1
+            return
+        end
+        scanState.replicateRetryPass = scanState.replicateRetryPass + 1
+        scanState.replicateRetryQueue = remaining
+        scanState.replicateRetryNext = {}
+        scanState.replicateRetryIndex = 1
+        if #remaining > 0 and scanState.replicateRetryPass < 4 then
+            scanState.replicateRetryWaitUntil = now + 0.25
+            return
+        end
+    end
+
+    FinishFullReplicateScan()
+end
+
+local function ProcessAuctionatorIngest()
+    local queue = scanState.auctionatorIngestQueue
+    if not queue then return end
+
+    local startIdx = scanState.auctionatorIngestIndex
+    local total = #queue
+    local endIdx = math.min(startIdx + 249, total)
+    for idx = startIdx, endIdx do
+        local row = queue[idx]
+        local info = row and row.replicateInfo
+        local itemID = info and info[17]
+        if itemID and row.itemLink and IsEquipmentItem(itemID) then
+            local buyout = info[10] or 0
+            if RecordCachedLink(itemID, row.itemLink, 0, buyout, info[1]) then
+                scanState.auctionatorIngestCount = scanState.auctionatorIngestCount + 1
+            end
+        end
+    end
+
+    scanState.auctionatorIngestIndex = endIdx + 1
+    if scanState.auctionatorIngestIndex > total then
+        scanState.auctionatorIngestQueue = nil
+        scanState.auctionatorIngestIndex = 0
+        if memoryRealmCache and (memoryRealmCache.variantCount or 0) > CACHE_MAX_ITEMS then
+            PruneLinkCache()
+        end
+        local rc = memoryRealmCache or GetRealmCache()
+        rc.scanTime = GetNowEpoch()
+        local added = scanState.auctionatorIngestCount or 0
+        scanState.auctionatorIngestCount = 0
+        if AGS.UI and AGS.UI.SetStatus and not AGS.IsScanning and not AGS.IsFullScanning and not scanState.pendingBuyItem then
+            AGS.UI:SetStatus(string.format(L.STATUS_FULL_SCAN_AUCTIONATOR or "Captured %d gear items from Auctionator scan.", added))
+        end
+    end
+end
+
+local auctionatorHooked = false
+local function TryHookAuctionator()
+    if auctionatorHooked then return end
+    local Auc = _G["Auctionator"]
+    if not Auc or not Auc.EventBus or not Auc.EventBus.Register then return end
+    if not Auc.FullScan or not Auc.FullScan.Events or not Auc.FullScan.Events.ScanComplete then return end
+
+    auctionatorHooked = true
+    Auc.EventBus:Register({
+        ReceiveEvent = function(_, eventName, scanData)
+            if eventName == Auc.FullScan.Events.ScanComplete and type(scanData) == "table" and #scanData > 0 then
+                scanState.auctionatorIngestQueue = scanData
+                scanState.auctionatorIngestIndex = 1
+                scanState.auctionatorIngestCount = 0
+            end
+        end
+    }, { Auc.FullScan.Events.ScanComplete })
+end
+
+local function BeginReplicateProcess(total)
+    scanState.replicateTotal = total
+    scanState.replicateIndex = 0
+    scanState.replicateRetryQueue = {}
+    scanState.replicateRetryNext = {}
+    scanState.replicateRetryIndex = 1
+    scanState.replicateRetryPass = 0
+    scanState.replicateRetryWaitUntil = 0
+    scanState.phase = SCAN_STATE_REPLICATE_PROCESS
+end
+
 local function OnUpdate(self, elapsed)
+    local now = GetTime()
+    ProcessAuctionatorIngest()
+    ProcessPendingHyperlinks(now)
+    ProcessResolveQueue(now)
+
+    if AGS.IsFullScanning then
+        if scanState.phase == SCAN_STATE_REPLICATE_WAIT then
+            if now - scanState.lastRequestTime > 12.0 then
+                local existingTotal = (C_AuctionHouse and C_AuctionHouse.GetNumReplicateItems and C_AuctionHouse.GetNumReplicateItems()) or 0
+                if existingTotal > 0 then
+                    BeginReplicateProcess(existingTotal)
+                else
+                    AGS.IsFullScanning = false
+                    scanState.phase = SCAN_STATE_IDLE
+                    if AGS.UI then AGS.UI:SetStatus(L.STATUS_FULL_SCAN_FAILED or "Full gear scan timed out or on cooldown. Use Search AH or retry.") end
+                end
+            end
+        elseif scanState.phase == SCAN_STATE_REPLICATE_PROCESS then
+            ProcessReplicateIndices(now)
+        end
+        return
+    end
+
     if not AGS.IsScanning then return end
 
     if scanState.phase == SCAN_STATE_BROWSING or scanState.phase == SCAN_STATE_THROTTLED then
-        if GetTime() - scanState.lastRequestTime > 15.0 then
-            AGS.IsScanning = false
-            scanState.phase = SCAN_STATE_IDLE
-            scanState.pendingQuery = nil
-            scanState.pendingMore = false
+        if now - scanState.lastRequestTime > 15.0 then
+            ResetScanState()
             if AGS.UI then AGS.UI:SetStatus(L.STATUS_TIMED_OUT or "Scan timed out. Try again.") end
         end
         return
     end
 
     if scanState.phase == SCAN_STATE_PROCESSING then
-        if scanState.retryWaitUntil > 0 and GetTime() < scanState.retryWaitUntil then
+        if scanState.retryWaitUntil > 0 and now < scanState.retryWaitUntil then
             return
         end
         scanState.retryWaitUntil = 0
 
         local batch = scanState.pendingResults
         local startIdx = scanState.batchIndex
-        local endIdx = math.min(startIdx + scanState.batchPerFrame - 1, #batch)
+        local profStop = debugprofilestop
+        local budgetStart = profStop and profStop() or nil
+        local maxPerFrame = budgetStart and 120 or scanState.batchPerFrame
+        local endIdx = math.min(startIdx + maxPerFrame - 1, #batch)
+        local processedUntil = startIdx - 1
 
         for i = startIdx, endIdx do
             local item = BuildBrowseItem(batch[i])
             if item == false then
-                if scanState.retryPass < 5 then
+                local tries = (batch[i]._retryCount or 0) + 1
+                if tries < 5 then
+                    batch[i]._retryCount = tries
                     table.insert(scanState.retryQueue, batch[i])
                 end
-            elseif item and PassesFilter(item, true) then
-                table.insert(AGS.RawResults, item)
-                if not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0 then
-                    table.insert(AGS.Results, item)
-                end
+            elseif item then
+                ProcessBrowseItemWithCache(item)
+            end
+            processedUntil = i
+            if budgetStart and i < endIdx and (profStop() - budgetStart) >= 10 then
+                break
             end
         end
 
-        scanState.batchIndex = endIdx + 1
+        scanState.batchIndex = processedUntil + 1
 
         if scanState.batchIndex > #batch then
-            if #scanState.retryQueue > 0 and scanState.retryPass < 5 then
+            if not C_AuctionHouse.HasFullBrowseResults() then
                 scanState.pendingResults = scanState.retryQueue
                 scanState.retryQueue = {}
-                scanState.batchIndex = 1
-                scanState.retryPass = scanState.retryPass + 1
-                scanState.retryWaitUntil = GetTime() + 0.18
-                return
-            end
-
-            scanState.pendingResults = {}
-            scanState.retryQueue = {}
-            scanState.retryPass = 0
-            scanState.batchIndex = 0
-
-            if not C_AuctionHouse.HasFullBrowseResults() then
-                DispatchBrowseOrWait(nil)
+                scanState.batchIndex = (#scanState.pendingResults > 0) and 1 or 0
+                if scanState.moreInFlight then
+                    scanState.phase = SCAN_STATE_BROWSING
+                else
+                    DispatchBrowseOrWait(nil)
+                end
                 if scanState.phase == SCAN_STATE_BROWSING and AGS.UI then
                     AGS.UI:SetStatus(string.format(L.STATUS_SCAN_MORE or "Scanning more results... (%d matches so far)", #AGS.Results))
                 end
+            elseif #scanState.retryQueue > 0 then
+                scanState.pendingResults = scanState.retryQueue
+                scanState.retryQueue = {}
+                scanState.batchIndex = 1
+                scanState.retryWaitUntil = now + 0.18
+                return
             else
-                AGS.IsScanning = false
-                scanState.phase = SCAN_STATE_IDLE
-                AGS:SortResults()
-                if AGS.UI then
-                    AGS.UI:SetStatus(string.format(L.STATUS_COMPLETE or "Scan complete. Found %d matching gear items.", #AGS.Results))
-                end
+                scanState.pendingResults = {}
+                scanState.retryQueue = {}
+                scanState.batchIndex = 0
+                FinishBrowseScan()
             end
         else
             if AGS.UI then
@@ -1490,13 +2533,15 @@ f:SetScript("OnUpdate", OnUpdate)
 ---------------------------------------------------------------------------
 local function QueueBrowseBatch(results)
     if not results or #results == 0 then
-        if C_AuctionHouse.HasFullBrowseResults() then
-            AGS.IsScanning = false
-            scanState.phase = SCAN_STATE_IDLE
-            AGS:SortResults()
-            if AGS.UI then
-                AGS.UI:SetStatus(string.format(L.STATUS_COMPLETE or "Scan complete. Found %d matching gear items.", #AGS.Results))
+        if #scanState.pendingResults > 0 then
+            if scanState.batchIndex == 0 then
+                scanState.batchIndex = 1
             end
+            scanState.retryWaitUntil = GetTime() + 0.18
+            scanState.phase = SCAN_STATE_PROCESSING
+            TryPipelineMoreBrowseResults()
+        elseif C_AuctionHouse.HasFullBrowseResults() then
+            FinishBrowseScan()
         end
         return
     end
@@ -1508,94 +2553,243 @@ local function QueueBrowseBatch(results)
         scanState.batchIndex = 1
     end
     scanState.phase = SCAN_STATE_PROCESSING
+    TryPipelineMoreBrowseResults()
+end
+
+local function ItemLinksMatch(a, b)
+    if not a or not b or a == "" or b == "" then return false end
+    if a == b then return true end
+    local payA = string.match(a, "|H(item:[^|]+)|h")
+    local payB = string.match(b, "|H(item:[^|]+)|h")
+    return payA ~= nil and payA == payB
+end
+
+local function FindMatchingSearchResult(itemKey, targetLink, requireBuyout)
+    local numResults = C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
+    if numResults == 0 then return nil, 0 end
+
+    local firstValid = nil
+    local exactMatch = nil
+    for i = 1, numResults do
+        local info = C_AuctionHouse.GetItemSearchResultInfo(itemKey, i)
+        if info then
+            if info.itemLink and info.itemLink ~= "" then
+                RecordCachedLink(itemKey.itemID, info.itemLink, itemKey.itemLevel or 0, info.buyoutAmount or 0)
+            end
+            local hasBuyout = info.auctionID and info.buyoutAmount and info.buyoutAmount > 0
+            if not requireBuyout or hasBuyout then
+                if not firstValid then
+                    firstValid = info
+                end
+                if targetLink and targetLink ~= "" and ItemLinksMatch(info.itemLink, targetLink) then
+                    exactMatch = info
+                    break
+                end
+            end
+        end
+    end
+    return exactMatch or firstValid or (not requireBuyout and C_AuctionHouse.GetItemSearchResultInfo(itemKey, 1) or nil), numResults
+end
+
+local function InitAuctionHouseSession()
+    TryHookAuctionator()
+    if AGS.UI and AGS.UI.Initialize and not AGS.UI.initialized then
+        C_Timer.After(0.05, function() AGS.UI:Initialize() end)
+    end
 end
 
 f:SetScript("OnEvent", function(self, event, ...)
-    if event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" then
+    if event == "ADDON_LOADED" then
+        local loadedName = ...
+        if loadedName == addonName then
+            PruneLinkCache()
+            BuildSuffixLookupTable()
+            TryHookAuctionator()
+        elseif loadedName == "Auctionator" then
+            TryHookAuctionator()
+        end
+    elseif event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" then
         local interactionType = ...
         if Enum.PlayerInteractionType and interactionType == Enum.PlayerInteractionType.Auctioneer then
-            if AGS.UI and AGS.UI.Initialize and not AGS.UI.initialized then
-                C_Timer.After(0.05, function() AGS.UI:Initialize() end)
-            end
+            InitAuctionHouseSession()
         end
     elseif event == "AUCTION_HOUSE_SHOW" then
-        if AGS.UI and AGS.UI.Initialize and not AGS.UI.initialized then
-            C_Timer.After(0.05, function() AGS.UI:Initialize() end)
-        end
+        InitAuctionHouseSession()
     elseif event == "AUCTION_HOUSE_CLOSED" then
-        AGS.IsScanning = false
-        scanState.phase = SCAN_STATE_IDLE
-        scanState.pendingResults = {}
-        scanState.retryQueue = {}
-        scanState.retryPass = 0
-        scanState.retryWaitUntil = 0
-        scanState.batchIndex = 0
-        scanState.pendingQuery = nil
-        scanState.pendingMore = false
-        scanState.pendingBuyItem = nil
-        scanState.pendingInspectItem = nil
+        ResetScanState()
         for _, it in ipairs(AGS.RawResults) do
             it.readyAuctionID = nil
             it.readyBuyoutAmount = nil
         end
+    elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+        if not AGS.IsFullScanning then return end
+        local total = (C_AuctionHouse and C_AuctionHouse.GetNumReplicateItems and C_AuctionHouse.GetNumReplicateItems()) or 0
+        if total <= 0 then return end
+        if scanState.phase == SCAN_STATE_REPLICATE_WAIT then
+            BeginReplicateProcess(total)
+        elseif total > (scanState.replicateTotal or 0) then
+            scanState.replicateTotal = total
+        end
+    elseif event == "ITEM_KEY_ITEM_INFO_RECEIVED" then
+        if AGS.IsScanning and scanState.phase == SCAN_STATE_PROCESSING and scanState.retryWaitUntil > 0 then
+            scanState.retryWaitUntil = math.min(scanState.retryWaitUntil, GetTime() + 0.04)
+        end
     elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
         if not AGS.IsScanning then return end
+        scanState.moreInFlight = false
+        scanState.hasReceivedFirstPage = true
         QueueBrowseBatch(C_AuctionHouse.GetBrowseResults())
     elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
         if not AGS.IsScanning then return end
         local addedResults = ...
+        scanState.moreInFlight = false
         QueueBrowseBatch(addedResults)
+    elseif event == "GET_ITEM_INFO_RECEIVED" then
+        local itemID = ...
+        if itemID == PROBE_ITEM_ID and not suffixTableReady then
+            BuildSuffixLookupTable()
+        end
+        if itemID and #scanState.pendingHyperlinkItems > 0 then
+            for i = #scanState.pendingHyperlinkItems, 1, -1 do
+                local item = scanState.pendingHyperlinkItems[i]
+                if item and item.itemID == itemID and item.pendingHyperlink and not item.resolvedItemLink then
+                    if ApplyResolvedItemLink(item, item.pendingHyperlink) then
+                        table.remove(scanState.pendingHyperlinkItems, i)
+                        OnItemResolved(item)
+                    end
+                end
+            end
+        end
     elseif event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
-        if not AGS.IsScanning or scanState.phase ~= SCAN_STATE_THROTTLED then return end
-        if scanState.pendingQuery then
-            DispatchBrowseOrWait(scanState.pendingQuery)
-        elseif scanState.pendingMore then
-            DispatchBrowseOrWait(nil)
+        if AGS.IsScanning and scanState.phase == SCAN_STATE_THROTTLED then
+            if scanState.pendingQuery then
+                DispatchBrowseOrWait(scanState.pendingQuery)
+            elseif scanState.pendingMore then
+                DispatchBrowseOrWait(nil)
+            end
+        elseif AGS.IsScanning and scanState.phase == SCAN_STATE_PROCESSING and scanState.pendingMore and not scanState.moreInFlight then
+            scanState.pendingMore = false
+            TryPipelineMoreBrowseResults()
+        elseif not AGS.IsScanning and (#scanState.resolveQueue > 0 or scanState.pendingResolveItem) then
+            scanState.resolveWaitUntil = math.min(scanState.resolveWaitUntil, GetTime() + 0.05)
         end
     elseif event == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then
-        if not AGS.IsScanning then return end
-        if scanState.phase == SCAN_STATE_BROWSING then
-            -- Re-queue dropped query/page when AH throttle clears
-            scanState.phase = SCAN_STATE_THROTTLED
-            if #scanState.pendingResults == 0 and #AGS.Results == 0 and scanState.lastQuery then
-                scanState.pendingQuery = scanState.lastQuery
-            else
+        if AGS.IsScanning then
+            if scanState.phase == SCAN_STATE_BROWSING then
+                -- Re-queue dropped query/page when AH throttle clears
+                scanState.moreInFlight = false
+                scanState.phase = SCAN_STATE_THROTTLED
+                if not scanState.hasReceivedFirstPage and scanState.lastQuery then
+                    scanState.pendingQuery = scanState.lastQuery
+                else
+                    scanState.pendingMore = true
+                end
+                if AGS.UI then AGS.UI:SetStatus(L.STATUS_THROTTLE_RETRY or "AH throttled – retrying automatically...") end
+            elseif scanState.phase == SCAN_STATE_PROCESSING and scanState.moreInFlight then
+                scanState.moreInFlight = false
                 scanState.pendingMore = true
             end
-            if AGS.UI then AGS.UI:SetStatus(L.STATUS_THROTTLE_RETRY or "AH throttled – retrying automatically...") end
+        else
+            if scanState.pendingBuyItem then
+                scanState.pendingBuyItem = nil
+                scanState.buySentTime = 0
+                if AGS.UI then AGS.UI:SetStatus(L.STATUS_THROTTLE_WAIT or "Waiting for AH throttle...") end
+            end
+            if scanState.pendingResolveItem then
+                local dropped = scanState.pendingResolveItem
+                scanState.pendingResolveItem = nil
+                dropped._resolveRetries = (dropped._resolveRetries or 0) + 1
+                if dropped._resolveRetries <= 2 then
+                    dropped.inspectQueried = false
+                    table.insert(scanState.resolveQueue, 1, dropped)
+                else
+                    dropped.inspectFailed = true
+                end
+                scanState.resolveWaitUntil = GetTime() + 0.6
+            end
+            if scanState.pendingInspectItem then
+                local dropped = scanState.pendingInspectItem
+                scanState.pendingInspectItem = nil
+                scanState.inspectSentTime = 0
+                dropped.inspectQueried = false
+            end
         end
     elseif event == "AUCTION_HOUSE_BROWSE_FAILURE" then
         if not AGS.IsScanning then return end
-        AGS.IsScanning = false
-        scanState.phase = SCAN_STATE_IDLE
-        scanState.pendingQuery = nil
-        scanState.pendingMore = false
+        ResetScanState()
         if AGS.UI then AGS.UI:SetStatus(L.STATUS_BROWSE_FAILED or "Auction House browse failed. Wait a moment and retry.") end
+    elseif event == "AUCTION_HOUSE_PURCHASE_COMPLETED" then
+        local auctionID = ...
+        local purchase = scanState.activePurchase
+        if purchase and (not auctionID or auctionID == purchase.auctionID) then
+            scanState.activePurchase = nil
+            if AGS.UI then
+                AGS.UI:SetStatus(string.format(L.STATUS_PURCHASED or "Purchased %s for %s!", purchase.item.link or purchase.item.name, GetMoneyString(purchase.amount, true)))
+            end
+        end
+    elseif event == "AUCTION_HOUSE_SHOW_ERROR" or event == "UI_ERROR_MESSAGE" then
+        local purchase = scanState.activePurchase
+        if purchase and (event == "AUCTION_HOUSE_SHOW_ERROR" or (GetTime() - purchase.time) < 2.0) then
+            local errMsg = (event == "UI_ERROR_MESSAGE") and select(2, ...) or (...)
+            scanState.activePurchase = nil
+            local isSecret = _G["issecretvalue"]
+            if isSecret and isSecret(errMsg) then errMsg = nil end
+            if AGS.UI then
+                if type(errMsg) == "string" and errMsg ~= "" then
+                    AGS.UI:SetStatus(errMsg)
+                else
+                    AGS.UI:SetStatus(string.format(L.STATUS_BUYOUT_FAILED or "Buyout failed for %s.", purchase.item.link or purchase.item.name))
+                end
+            end
+        end
     elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
         local itemKey = ...
         local pendingBuy = scanState.pendingBuyItem
         local pendingInspect = scanState.pendingInspectItem
+        local pendingResolve = scanState.pendingResolveItem
         local buyMatches = pendingBuy and ItemKeysMatch(itemKey, pendingBuy.itemKey)
         local inspectMatches = pendingInspect and ItemKeysMatch(itemKey, pendingInspect.itemKey)
+        local resolveMatches = pendingResolve and ItemKeysMatch(itemKey, pendingResolve.itemKey)
 
-        local numResults = (buyMatches or inspectMatches) and C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
-        local firstInfo = (numResults and numResults > 0) and C_AuctionHouse.GetItemSearchResultInfo(itemKey, 1) or nil
+        if not (buyMatches or inspectMatches or resolveMatches) then return end
+
+        local targetForMatch = (buyMatches and (pendingBuy.resolvedItemLink or pendingBuy.link))
+            or (inspectMatches and pendingInspect.link)
+            or (resolveMatches and pendingResolve.link)
+        local firstInfo = FindMatchingSearchResult(itemKey, targetForMatch, buyMatches)
+
+        if resolveMatches then
+            scanState.pendingResolveItem = nil
+            scanState.resolveWaitUntil = GetTime() + 0.12
+            if firstInfo and firstInfo.itemLink then
+                if ApplyResolvedItemLink(pendingResolve, firstInfo.itemLink) then
+                    OnItemResolved(pendingResolve)
+                end
+            else
+                pendingResolve.inspectFailed = true
+            end
+            UpdateResolveStatus()
+        end
 
         if inspectMatches then
             scanState.pendingInspectItem = nil
+            scanState.inspectSentTime = 0
             if firstInfo and firstInfo.itemLink then
-                ApplyResolvedItemLink(pendingInspect, firstInfo.itemLink)
-                if AGS.UI then
-                    if AGS.UI.UpdateResults then AGS.UI:UpdateResults() end
-                    if AGS.UI.RefreshTooltipForItem then AGS.UI:RefreshTooltipForItem(pendingInspect) end
+                if ApplyResolvedItemLink(pendingInspect, firstInfo.itemLink) then
+                    OnItemResolved(pendingInspect)
                 end
+            else
+                pendingInspect.inspectFailed = true
             end
         end
 
         if buyMatches then
             scanState.pendingBuyItem = nil
+            scanState.buySentTime = 0
             if firstInfo and firstInfo.itemLink then
-                ApplyResolvedItemLink(pendingBuy, firstInfo.itemLink)
+                if ApplyResolvedItemLink(pendingBuy, firstInfo.itemLink) then
+                    OnItemResolved(pendingBuy)
+                end
             end
             if firstInfo and firstInfo.auctionID and firstInfo.buyoutAmount and firstInfo.buyoutAmount > 0 then
                 pendingBuy.readyAuctionID = firstInfo.auctionID

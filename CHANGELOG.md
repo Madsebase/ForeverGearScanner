@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.3.0
+
+- **Added a Full Gear Scan button** so you can snapshot all Auction House equipment once and get instant stat filtering and Pawn upgrade scores on random-enchant gear (such as *"of the Owl"* or *"of the Tiger"*).
+- **Added automatic Auctionator support:** If you run a Full Scan in Auctionator, Forever Gear Scanner automatically reuses those results so you do not need to scan twice.
+- **Added live progress percentages** during Full Gear Scans so you can see how far along the scan is.
+- **Improved Search AH speed:** Multi-page searches now load the next page while your current results are being read, and **Pawn Upgrades Only** searches skip grey junk and non-upgrade items much faster.
+- **Improved random-enchant matching:** Gear with random stats now resolves cleanly during searches and hover without needing extra clicks, and Buyout matches the exact variant you clicked instead of picking a different random enchant.
+- **Fixed a bug where** some random-enchant items showed empty brackets `[]` instead of their full item name.
+- **Fixed a bug where** Full Gear Scan could get stuck repeating near the start while the gear count kept climbing forever.
+- **Fixed a bug where** hovering or clicking Buyout during heavy Auction House throttling could freeze stat loading until you closed the Auction House.
+- **Fixed a bug where** clicking Confirm Buy could say `"Purchased!"` even when the purchase failed (for example, not enough gold or the item was already sold).
+- **Fixed a bug where** clicking Buyout on an item with only bid auctions left could overwrite the card with the wrong listing's stats.
+- **Fixed a bug where** multi-page searches with strict filters could loop back to page 1 when the Auction House throttled page 2.
+- **Fixed a bug where** a stale cached price could hide a cheaper live listing when using a Max Price filter.
+
 ## v1.2.3
 
 - **Random-enchant stat resolution on hover & live tooltip/card refresh:** Items whose browse `ItemKey` hides rolled stats behind `<Random enchantment>` (or statless Uncommon+ gear) now display a `Stats on hover` pill instead of blank space, resolve the cheapest listing's concrete `itemLink` via a debounced `SendSearchQuery` on icon hover (and during `Buyout` inspect), and immediately update both the card's stat pills / Pawn upgrade score and the open `GameTooltip`.

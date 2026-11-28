@@ -250,7 +250,7 @@ local editWeaponMin, editWeaponMax, editDpsMin, editDpsMax, editSpeedMin, editSp
 local editArmorMin, editArmorMax
 local editReqLevelMin, editReqLevelMax
 local checkUsableOnly, checkPawnUpgrades, editBuyoutGold, editBuyoutSilver, editBuyoutCopper
-local btnSearch, btnClear, txtStatus
+local btnFullScan, btnSearch, btnClear, txtStatus
 local statContainer
 local sortBar, sortActiveText, emptyText
 local sortButtons = {}
@@ -1106,21 +1106,10 @@ end
 ---------------------------------------------------------------------------
 -- Item Cards & Virtual Scroll
 ---------------------------------------------------------------------------
-local CARD_POOL_SIZE = 10
+local INITIAL_CARD_POOL_SIZE = 10
 local CARD_HEIGHT = 96
 local resultScrollFrame
 local resultScrollChild
-
-local function NeedsStatsInspect(item)
-    if not item or not item.itemKey or item.resolvedItemLink then return false end
-    local p = item.parsed
-    if p and p.hasRandomEnchant then return true end
-    local missingStats = not p or (next(p.stats) == nil and #p.effects == 0)
-    if missingStats and ((item.itemKey.itemSuffix and item.itemKey.itemSuffix ~= 0) or (item.quality or 0) >= 2) then
-        return true
-    end
-    return false
-end
 
 local function CreateItemCard(parent)
     local card = CreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
@@ -1151,7 +1140,7 @@ local function CreateItemCard(parent)
         elseif card.itemKey and GameTooltip.SetItemKey then
             local reqLvl = AGS.GetItemKeyRequiredLevel and AGS.GetItemKeyRequiredLevel(card.itemKey) or (card.itemKey.requiredLevel or 0)
             GameTooltip:SetItemKey(card.itemKey.itemID, card.itemKey.itemLevel or 0, card.itemKey.itemSuffix or 0, reqLvl)
-            if NeedsStatsInspect(item) and not item.inspectQueried and C_AuctionHouse and C_AuctionHouse.SendSearchQuery then
+            if AGS.NeedsStatsInspect and AGS.NeedsStatsInspect(item) and not item.inspectQueried and C_AuctionHouse and C_AuctionHouse.SendSearchQuery then
                 GameTooltip:AddLine(L.TT_LOADING_STATS or "Loading item stats...", 0.6, 0.8, 1)
                 if C_Timer and C_Timer.After then
                     C_Timer.After(0.12, function()
@@ -1361,7 +1350,14 @@ local function PopulateCard(card, item)
     local r, g, b = GetQualityRGB(item.quality)
     card.qStrip:SetVertexColor(r, g, b)
     card.nameText:SetWidth(0)
-    card.nameText:SetText(item.link or item.name)
+    local displayName = item.link or item.name
+    local linkLabel = item.link and string.match(item.link, "|h%[(.-)%]|h")
+    if string.find(item.link or "", "|H", 1, true) and (not linkLabel or linkLabel == "") then
+        displayName = (item.name and item.name ~= "") and ("[" .. item.name .. "]") or string.format(L.ITEM_PREFIX or "Item #%d", item.itemID or 0)
+    elseif not item.resolvedItemLink and item.name and linkLabel and #item.name > #linkLabel then
+        displayName = "[" .. item.name .. "]"
+    end
+    card.nameText:SetText(displayName)
     card.nameText:SetTextColor(r, g, b)
 
     -- Pawn Upgrade Badge anchored tight to item name and clamped clear of price column
@@ -1470,7 +1466,7 @@ local function PopulateCard(card, item)
         end
     end
 
-    if pillState.pIdx == 1 and NeedsStatsInspect(item) then
+    if pillState.pIdx == 1 and AGS.NeedsStatsInspect and AGS.NeedsStatsInspect(item) then
         AddCardPill(card.pillContainer, pillState, L.CARD_RANDOM_STATS or "Stats on hover", nil, nil, 0.7, 0.7, 0.7)
     end
 
@@ -1495,7 +1491,7 @@ local function GetVisibleCardCount()
         h = (rightPanel:GetHeight() or 0) - 36
     end
     if h <= 0 then h = 414 end
-    return math.max(1, math.min(CARD_POOL_SIZE, math.floor((h - 5) / CARD_HEIGHT)))
+    return math.max(1, math.floor((h - 5) / CARD_HEIGHT))
 end
 
 local function UpdateSortBar()
@@ -1581,17 +1577,30 @@ local function CreateSortBar(parent)
     UpdateSortBar()
 end
 
+local function EnsureCardPool(needed)
+    if not resultScrollChild or not rightPanel then return end
+    local cardWidth = math.max(400, rightPanel:GetWidth() - 35)
+    while #cards < needed do
+        local card = CreateItemCard(resultScrollChild)
+        card:SetWidth(cardWidth)
+        card:SetHeight(CARD_HEIGHT - 5)
+        card:Hide()
+        table.insert(cards, card)
+    end
+end
+
 local function RefreshVisibleCards()
     if not resultScrollFrame or not AGS.Results then return end
 
     local visibleCount = GetVisibleCardCount()
+    EnsureCardPool(visibleCount)
     local totalResults = #AGS.Results
     local offset = FauxScrollFrame_GetOffset(resultScrollFrame)
 
     FauxScrollFrame_Update(resultScrollFrame, totalResults, visibleCount, CARD_HEIGHT)
 
     local cardWidth = rightPanel:GetWidth() - 35
-    for i = 1, CARD_POOL_SIZE do
+    for i = 1, #cards do
         local card = cards[i]
         if card then
             local dataIndex = offset + i
@@ -1725,7 +1734,7 @@ function UI:Initialize()
 
     local lpScroll = CreateFrame("ScrollFrame", "FGS_LeftScroll", leftPanel, "UIPanelScrollFrameTemplate")
     lpScroll:SetPoint("TOPLEFT", 5, -5)
-    lpScroll:SetPoint("BOTTOMRIGHT", -25, 40)
+    lpScroll:SetPoint("BOTTOMRIGHT", -25, 68)
     StripScrollbar(lpScroll)
 
     lpScrollChild = CreateFrame("Frame", nil, lpScroll)
@@ -1740,6 +1749,37 @@ function UI:Initialize()
 
     LayoutFilterPanel()
     SyncCascadeControls()
+
+    btnFullScan = CreateFrame("Button", "FGS_BtnFullScan", leftPanel, "UIPanelButtonTemplate")
+    btnFullScan:SetSize(256, 22)
+    btnFullScan:SetPoint("BOTTOMLEFT", 10, 39)
+    btnFullScan:SetText(L.BTN_FULL_SCAN or "Full Gear Scan")
+    btnFullScan:SetScript("OnClick", function()
+        if AGS.StartFullScan then AGS:StartFullScan() end
+    end)
+    btnFullScan:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(L.TT_FULL_SCAN_TITLE or "Full Equipment Scan", 1, 0.82, 0)
+        GameTooltip:AddLine(L.TT_FULL_SCAN_BODY or "Scans all AH equipment once so random-enchant stats match instantly on Search AH. Also captures Auctionator Full Scans automatically.", 1, 1, 1, true)
+        if AGS.GetSnapshotInfo then
+            local count, scanTime = AGS:GetSnapshotInfo()
+            if count > 0 then
+                GameTooltip:AddLine(" ")
+                if scanTime and scanTime > 0 then
+                    local ageSec = math.max(0, ((time and time()) or math.floor((GetTime and GetTime()) or 0)) - scanTime)
+                    local ageStr = ageSec < 60 and (ageSec .. "s") or (math.floor(ageSec / 60) .. "m")
+                    GameTooltip:AddLine(string.format(L.TT_FULL_SCAN_CACHED or "Cached snapshot: %d gear links (%s ago)", count, ageStr), 0.2, 1, 0.2)
+                else
+                    GameTooltip:AddLine(string.format(L.TT_FULL_SCAN_CACHED_NO_TIME or "Cached snapshot: %d gear links", count), 0.2, 1, 0.2)
+                end
+            else
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(L.TT_FULL_SCAN_EMPTY or "Cached snapshot: None yet", 0.7, 0.7, 0.7)
+            end
+        end
+        GameTooltip:Show()
+    end)
+    btnFullScan:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     btnSearch = CreateFrame("Button", nil, leftPanel, "UIPanelButtonTemplate")
     btnSearch:SetSize(124, 25)
@@ -1782,14 +1822,7 @@ function UI:Initialize()
         FauxScrollFrame_OnVerticalScroll(self, offset, CARD_HEIGHT, RefreshVisibleCards)
     end)
 
-    local cardWidth = math.max(400, rightPanel:GetWidth() - 35)
-    for i = 1, CARD_POOL_SIZE do
-        local card = CreateItemCard(resultScrollChild)
-        card:SetWidth(cardWidth)
-        card:SetHeight(CARD_HEIGHT - 5)
-        card:Hide()
-        table.insert(cards, card)
-    end
+    EnsureCardPool(INITIAL_CARD_POOL_SIZE)
 
     isInitialized = true
     UI.initialized = true
