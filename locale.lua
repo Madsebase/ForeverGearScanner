@@ -116,6 +116,7 @@ local UI_STRINGS = {
         STATUS_TIMED_OUT = "Scan timed out. Try again.",
         STATUS_SCAN_MORE = "Scanning more results... (%d matches so far)",
         STATUS_PARSING = "Parsing tooltips... (%d / %d, %d matches)",
+        STATUS_RESOLVING = "Found %d matches - resolving %d item stats...",
         STATUS_COMPLETE = "Scan complete. Found %d matching gear items.",
         STATUS_OPEN_AH_BUY = "Open the Auction House to buy items.",
         STATUS_PURCHASED = "Purchased %s for %s!",

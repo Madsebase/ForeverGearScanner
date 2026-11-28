@@ -40,6 +40,7 @@ f:RegisterEvent("AUCTION_HOUSE_CLOSED")
 f:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
 f:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
 f:RegisterEvent("ITEM_KEY_ITEM_INFO_RECEIVED")
+f:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 f:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
 f:RegisterEvent("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
 f:RegisterEvent("AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED")
@@ -61,6 +62,14 @@ local scanState = {
     lastRequestTime = 0,
     pendingBuyItem = nil,
     pendingInspectItem = nil,
+    pendingResolveItem = nil,
+    resolveCandidates = {},
+    resolveQueue = {},
+    resolveWaitUntil = 0,
+    resolveSentTime = 0,
+    resolveCount = 0,
+    resolveMaxPerScan = 45,
+    pendingHyperlinkItems = {},
     pendingQuery = nil,
     pendingMore = false,
 }
@@ -951,7 +960,7 @@ local function ResolveStatValue(parsed, statQuery)
     return nil
 end
 
-local function PassesFilter(item, ignoreUpgradesOnly)
+local function PassesBaseFilter(item, ignoreUpgradesOnly)
     local fl = AGS.Filters
 
     -- Gear-only: reject items without an equipment slot
@@ -992,7 +1001,7 @@ local function PassesFilter(item, ignoreUpgradesOnly)
     -- Pawn Upgrades Only filter
     if not ignoreUpgradesOnly and fl.upgradesOnly and (item.pawnUpgrade or 0) <= 0 then return false end
 
-    -- Tooltip-based filters
+    -- Tooltip-based non-stat filters
     local p = item.parsed
     if fl.minArmor > 0 and p.armor < fl.minArmor then return false end
     if fl.maxArmor > 0 and p.armor > fl.maxArmor then return false end
@@ -1010,8 +1019,13 @@ local function PassesFilter(item, ignoreUpgradesOnly)
         if fl.maxDamage > 0 and wMin > fl.maxDamage then return false end
     end
 
+    return true
+end
+
+local function PassesStatFilters(item)
+    local p = item.parsed
     -- Stat filters (canonical + aliases + raw text fallback)
-    for _, statF in ipairs(fl.stats) do
+    for _, statF in ipairs(AGS.Filters.stats) do
         local val = ResolveStatValue(p, statF.name)
         local passedStat = false
         if val then
@@ -1033,6 +1047,10 @@ local function PassesFilter(item, ignoreUpgradesOnly)
     return true
 end
 
+local function PassesFilter(item, ignoreUpgradesOnly)
+    return PassesBaseFilter(item, ignoreUpgradesOnly) and PassesStatFilters(item)
+end
+
 ---------------------------------------------------------------------------
 -- Build Item Record from BrowseResultInfo
 ---------------------------------------------------------------------------
@@ -1050,22 +1068,66 @@ local function BuildUnusableState(parsed, itemSubType, finalReqLevel)
     return u
 end
 
-local function ApplyResolvedItemLink(item, itemLink)
+local function NeedsStatsInspect(item)
+    if not item or not item.itemKey or item.resolvedItemLink then return false end
+    local p = item.parsed
+    if p and p.hasRandomEnchant then return true end
+    local missingStats = not p or (next(p.stats) == nil and #p.effects == 0)
+    if missingStats and ((item.itemKey.itemSuffix and item.itemKey.itemSuffix ~= 0) or (item.quality or 0) >= 2) then
+        return true
+    end
+    return false
+end
+AGS.NeedsStatsInspect = NeedsStatsInspect
+
+local function ListContains(list, target)
+    for _, v in ipairs(list) do
+        if v == target then return true end
+    end
+    return false
+end
+
+local function QueuePendingHyperlink(item, itemLink)
     if not item or not itemLink or itemLink == "" then return end
+    item.pendingHyperlink = itemLink
+    item._hyperlinkRetries = (item._hyperlinkRetries or 0) + 1
+    if C_Item and C_Item.RequestLoadItemDataByID and item.itemID then
+        C_Item.RequestLoadItemDataByID(item.itemID)
+    end
+    if not ListContains(scanState.pendingHyperlinkItems, item) then
+        table.insert(scanState.pendingHyperlinkItems, item)
+    end
+end
+
+local function ApplyResolvedItemLink(item, itemLink)
+    if not item or not itemLink or itemLink == "" then return false end
+
+    local newParsed = ParseHyperlinkTooltip(itemLink, item.ilvl)
+    if not newParsed or #newParsed.allLines == 0 or newParsed.isRetrieving then
+        QueuePendingHyperlink(item, itemLink)
+        return false
+    end
+
+    item.pendingHyperlink = nil
+    item._hyperlinkRetries = nil
     item.resolvedItemLink = itemLink
     item.link = itemLink
 
-    local newParsed = ParseHyperlinkTooltip(itemLink, item.ilvl)
-    if newParsed and #newParsed.allLines > 0 and not newParsed.isRetrieving then
-        item.parsed = newParsed
-        if newParsed.ilvl and newParsed.ilvl > 0 then
-            item.ilvl = newParsed.ilvl
-        end
-        if newParsed.reqLevel and newParsed.reqLevel > 0 then
-            item.reqLevel = newParsed.reqLevel
-        end
-        item.unusable = BuildUnusableState(newParsed, item.itemSubType, item.reqLevel or 0)
+    local linkName = string.match(itemLink, "|h%[(.-)%]|h")
+    if linkName and linkName ~= "" then
+        item.name = linkName
+    elseif newParsed.allLines[1] and newParsed.allLines[1] ~= "" then
+        item.name = newParsed.allLines[1]
     end
+
+    item.parsed = newParsed
+    if newParsed.ilvl and newParsed.ilvl > 0 then
+        item.ilvl = newParsed.ilvl
+    end
+    if newParsed.reqLevel and newParsed.reqLevel > 0 then
+        item.reqLevel = newParsed.reqLevel
+    end
+    item.unusable = BuildUnusableState(newParsed, item.itemSubType, item.reqLevel or 0)
 
     local pawnPct, pawnScale, pawnExisting, pawnUpgrades = EvaluatePawnUpgrade(itemLink, item.itemID)
     if pawnUpgrades then
@@ -1073,6 +1135,32 @@ local function ApplyResolvedItemLink(item, itemLink)
         item.pawnScale = pawnScale
         item.pawnExisting = pawnExisting
         item.pawnUpgrades = pawnUpgrades
+    end
+    return true
+end
+
+local function OnItemResolved(item)
+    if item._deferredCandidate then
+        item._deferredCandidate = nil
+        if PassesFilter(item, true) then
+            if not ListContains(AGS.RawResults, item) then
+                table.insert(AGS.RawResults, item)
+            end
+            if (not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0) and not ListContains(AGS.Results, item) then
+                table.insert(AGS.Results, item)
+            end
+            AGS:SortResults()
+        end
+    elseif AGS.Filters.upgradesOnly then
+        AGS:RebuildResults()
+    elseif AGS.SortKey ~= "buyout" then
+        AGS:SortResults()
+    elseif AGS.UI and AGS.UI.UpdateResults then
+        AGS.UI:UpdateResults()
+    end
+
+    if AGS.UI and AGS.UI.RefreshTooltipForItem then
+        AGS.UI:RefreshTooltipForItem(item)
     end
 end
 
@@ -1091,6 +1179,11 @@ local function BuildBrowseItem(browseResult)
     local parsed = ParseItemKeyTooltip(itemKey)
     local link = parsed.itemLink or itemLink
     local name = (keyInfo and keyInfo.itemName) or itemName
+    if itemKey.itemSuffix and itemKey.itemSuffix ~= 0 and parsed.allLines[1] and parsed.allLines[1] ~= "" then
+        if not name or #parsed.allLines[1] > #name then
+            name = parsed.allLines[1]
+        end
+    end
     if not name or not isCached or parsed.isRetrieving or #parsed.allLines == 0 then
         if C_Item.RequestLoadItemDataByID then
             C_Item.RequestLoadItemDataByID(itemKey.itemID)
@@ -1291,6 +1384,31 @@ local function DispatchBrowseOrWait(query)
     end
 end
 
+local function ResetResolveState()
+    scanState.pendingResolveItem = nil
+    scanState.resolveCandidates = {}
+    scanState.resolveQueue = {}
+    scanState.resolveWaitUntil = 0
+    scanState.resolveSentTime = 0
+    scanState.resolveCount = 0
+    scanState.pendingHyperlinkItems = {}
+end
+
+local function ResetScanState()
+    AGS.IsScanning = false
+    scanState.phase = SCAN_STATE_IDLE
+    scanState.pendingResults = {}
+    scanState.retryQueue = {}
+    scanState.retryPass = 0
+    scanState.retryWaitUntil = 0
+    scanState.batchIndex = 0
+    scanState.pendingQuery = nil
+    scanState.pendingMore = false
+    scanState.pendingBuyItem = nil
+    scanState.pendingInspectItem = nil
+    ResetResolveState()
+end
+
 function AGS:StartSearch()
     if not C_AuctionHouse or not C_AuctionHouse.SendBrowseQuery then
         if self.UI then self.UI:SetStatus(L.STATUS_AH_UNAVAILABLE or "Auction House API unavailable.") end
@@ -1299,14 +1417,8 @@ function AGS:StartSearch()
 
     self.Results = {}
     self.RawResults = {}
+    ResetScanState()
     self.IsScanning = true
-    scanState.pendingResults = {}
-    scanState.retryQueue = {}
-    scanState.retryPass = 0
-    scanState.retryWaitUntil = 0
-    scanState.batchIndex = 0
-    scanState.pendingBuyItem = nil
-    scanState.pendingInspectItem = nil
     scanState.lastQuery = nil
 
     if self.UI and self.UI.UpdateResults then
@@ -1359,11 +1471,25 @@ local function ItemKeysMatch(a, b)
 end
 
 function AGS:InspectItem(item)
-    if not item or not item.itemKey or item.resolvedItemLink or item.inspectQueried then return false end
+    if not item or not item.itemKey or item.resolvedItemLink then return false end
     if self.IsScanning or scanState.pendingBuyItem then return false end
     if not C_AuctionHouse or not C_AuctionHouse.SendSearchQuery then return false end
     if AuctionHouseFrame and AuctionHouseFrame.IsShown and not AuctionHouseFrame:IsShown() then return false end
-    if not IsAHReady() then return false end
+
+    if scanState.pendingResolveItem == item or scanState.pendingInspectItem == item then
+        return true
+    end
+    if scanState.pendingResolveItem or scanState.pendingInspectItem or not IsAHReady() then
+        for i = #scanState.resolveQueue, 1, -1 do
+            if scanState.resolveQueue[i] == item then
+                table.remove(scanState.resolveQueue, i)
+            end
+        end
+        item.inspectQueried = false
+        table.insert(scanState.resolveQueue, 1, item)
+        return true
+    end
+    if item.inspectQueried then return false end
 
     item.inspectQueried = true
     scanState.pendingInspectItem = item
@@ -1405,24 +1531,148 @@ function AGS:QuickBuyOrInspect(item)
 end
 
 ---------------------------------------------------------------------------
--- Batched Processing OnUpdate
+-- Background Auto-Resolution & Batched Processing OnUpdate
 ---------------------------------------------------------------------------
+local function UpdateResolveStatus()
+    if AGS.IsScanning or scanState.pendingBuyItem or not AGS.UI or not AGS.UI.SetStatus then return end
+    local remaining = #scanState.resolveQueue + (scanState.pendingResolveItem and 1 or 0)
+    if remaining > 0 then
+        AGS.UI:SetStatus(string.format(L.STATUS_RESOLVING or "Found %d matches - resolving %d item stats...", #AGS.Results, remaining))
+    else
+        AGS.UI:SetStatus(string.format(L.STATUS_COMPLETE or "Scan complete. Found %d matching gear items.", #AGS.Results))
+    end
+end
+
+local function QueueResolveCandidate(item, priority)
+    if not item or item._resolveQueued then return end
+    item._resolveQueued = true
+    item._resolvePriority = priority
+    table.insert(scanState.resolveCandidates, item)
+end
+
+local function StartResolveQueue()
+    local candidates = scanState.resolveCandidates
+    scanState.resolveCandidates = {}
+    if #candidates == 0 then
+        UpdateResolveStatus()
+        return
+    end
+
+    local inResults = {}
+    for _, it in ipairs(AGS.Results) do
+        inResults[it] = true
+    end
+
+    table.sort(candidates, function(a, b)
+        local rankA = (a._resolvePriority == 1 and inResults[a]) and 1 or ((a._resolvePriority == 1) and 2 or 3)
+        local rankB = (b._resolvePriority == 1 and inResults[b]) and 1 or ((b._resolvePriority == 1) and 2 or 3)
+        if rankA ~= rankB then return rankA < rankB end
+        return (a.buyoutPrice or 0) < (b.buyoutPrice or 0)
+    end)
+
+    scanState.resolveQueue = {}
+    local limit = math.min(#candidates, scanState.resolveMaxPerScan or 45)
+    for i = 1, limit do
+        local it = candidates[i]
+        if it and not it.resolvedItemLink and not it.inspectFailed and not it.inspectQueried then
+            table.insert(scanState.resolveQueue, it)
+        end
+    end
+
+    scanState.resolveWaitUntil = GetTime() + 0.15
+    UpdateResolveStatus()
+end
+
+local function FinishBrowseScan()
+    AGS.IsScanning = false
+    scanState.phase = SCAN_STATE_IDLE
+    AGS:SortResults()
+    StartResolveQueue()
+end
+
+local function ProcessPendingHyperlinks(now)
+    if #scanState.pendingHyperlinkItems == 0 then return end
+    for i = #scanState.pendingHyperlinkItems, 1, -1 do
+        local item = scanState.pendingHyperlinkItems[i]
+        if not item or item.resolvedItemLink or not item.pendingHyperlink then
+            table.remove(scanState.pendingHyperlinkItems, i)
+        elseif (item._nextHyperlinkRetry or 0) <= now then
+            if ApplyResolvedItemLink(item, item.pendingHyperlink) then
+                table.remove(scanState.pendingHyperlinkItems, i)
+                OnItemResolved(item)
+            elseif (item._hyperlinkRetries or 0) >= 8 then
+                table.remove(scanState.pendingHyperlinkItems, i)
+                item.pendingHyperlink = nil
+                item.inspectFailed = true
+            else
+                item._hyperlinkRetries = (item._hyperlinkRetries or 0) + 1
+                item._nextHyperlinkRetry = now + 0.18
+            end
+        end
+    end
+end
+
+local function ProcessResolveQueue(now)
+    if AGS.IsScanning or scanState.pendingBuyItem or scanState.pendingInspectItem then return end
+    if AuctionHouseFrame and AuctionHouseFrame.IsShown and not AuctionHouseFrame:IsShown() then
+        if #scanState.resolveQueue > 0 or scanState.pendingResolveItem then
+            ResetResolveState()
+        end
+        return
+    end
+
+    if scanState.pendingResolveItem then
+        if now - scanState.resolveSentTime > 2.5 then
+            scanState.pendingResolveItem.inspectFailed = true
+            scanState.pendingResolveItem = nil
+            scanState.resolveWaitUntil = now + 0.12
+            UpdateResolveStatus()
+        end
+        return
+    end
+
+    if #scanState.resolveQueue == 0 then return end
+    if now < scanState.resolveWaitUntil or not IsAHReady() then return end
+
+    while #scanState.resolveQueue > 0 do
+        local nextItem = table.remove(scanState.resolveQueue, 1)
+        if nextItem and not nextItem.resolvedItemLink and not nextItem.inspectFailed
+            and not nextItem.inspectQueried and not nextItem.pendingHyperlink then
+            if not C_AuctionHouse or not C_AuctionHouse.SendSearchQuery then
+                scanState.resolveQueue = {}
+                break
+            end
+            nextItem.inspectQueried = true
+            scanState.pendingResolveItem = nextItem
+            scanState.resolveSentTime = now
+            scanState.resolveCount = scanState.resolveCount + 1
+            C_AuctionHouse.SendSearchQuery(nextItem.itemKey, {
+                { sortOrder = Enum.AuctionHouseSortOrder.Price, reverseSort = false }
+            }, false)
+            UpdateResolveStatus()
+            return
+        end
+    end
+    UpdateResolveStatus()
+end
+
 local function OnUpdate(self, elapsed)
+    local now = GetTime()
+    ProcessPendingHyperlinks(now)
+    ProcessResolveQueue(now)
+
     if not AGS.IsScanning then return end
 
     if scanState.phase == SCAN_STATE_BROWSING or scanState.phase == SCAN_STATE_THROTTLED then
-        if GetTime() - scanState.lastRequestTime > 15.0 then
-            AGS.IsScanning = false
-            scanState.phase = SCAN_STATE_IDLE
-            scanState.pendingQuery = nil
-            scanState.pendingMore = false
+        if now - scanState.lastRequestTime > 15.0 then
+            ResetScanState()
             if AGS.UI then AGS.UI:SetStatus(L.STATUS_TIMED_OUT or "Scan timed out. Try again.") end
         end
         return
     end
 
     if scanState.phase == SCAN_STATE_PROCESSING then
-        if scanState.retryWaitUntil > 0 and GetTime() < scanState.retryWaitUntil then
+        if scanState.retryWaitUntil > 0 and now < scanState.retryWaitUntil then
             return
         end
         scanState.retryWaitUntil = 0
@@ -1437,10 +1687,18 @@ local function OnUpdate(self, elapsed)
                 if scanState.retryPass < 5 then
                     table.insert(scanState.retryQueue, batch[i])
                 end
-            elseif item and PassesFilter(item, true) then
-                table.insert(AGS.RawResults, item)
-                if not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0 then
-                    table.insert(AGS.Results, item)
+            elseif item and PassesBaseFilter(item, true) then
+                if PassesStatFilters(item) then
+                    table.insert(AGS.RawResults, item)
+                    if not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0 then
+                        table.insert(AGS.Results, item)
+                    end
+                    if NeedsStatsInspect(item) then
+                        QueueResolveCandidate(item, 1)
+                    end
+                elseif NeedsStatsInspect(item) and #AGS.Filters.stats > 0 then
+                    item._deferredCandidate = true
+                    QueueResolveCandidate(item, 2)
                 end
             end
         end
@@ -1453,7 +1711,7 @@ local function OnUpdate(self, elapsed)
                 scanState.retryQueue = {}
                 scanState.batchIndex = 1
                 scanState.retryPass = scanState.retryPass + 1
-                scanState.retryWaitUntil = GetTime() + 0.18
+                scanState.retryWaitUntil = now + 0.18
                 return
             end
 
@@ -1468,12 +1726,7 @@ local function OnUpdate(self, elapsed)
                     AGS.UI:SetStatus(string.format(L.STATUS_SCAN_MORE or "Scanning more results... (%d matches so far)", #AGS.Results))
                 end
             else
-                AGS.IsScanning = false
-                scanState.phase = SCAN_STATE_IDLE
-                AGS:SortResults()
-                if AGS.UI then
-                    AGS.UI:SetStatus(string.format(L.STATUS_COMPLETE or "Scan complete. Found %d matching gear items.", #AGS.Results))
-                end
+                FinishBrowseScan()
             end
         else
             if AGS.UI then
@@ -1491,12 +1744,7 @@ f:SetScript("OnUpdate", OnUpdate)
 local function QueueBrowseBatch(results)
     if not results or #results == 0 then
         if C_AuctionHouse.HasFullBrowseResults() then
-            AGS.IsScanning = false
-            scanState.phase = SCAN_STATE_IDLE
-            AGS:SortResults()
-            if AGS.UI then
-                AGS.UI:SetStatus(string.format(L.STATUS_COMPLETE or "Scan complete. Found %d matching gear items.", #AGS.Results))
-            end
+            FinishBrowseScan()
         end
         return
     end
@@ -1523,17 +1771,7 @@ f:SetScript("OnEvent", function(self, event, ...)
             C_Timer.After(0.05, function() AGS.UI:Initialize() end)
         end
     elseif event == "AUCTION_HOUSE_CLOSED" then
-        AGS.IsScanning = false
-        scanState.phase = SCAN_STATE_IDLE
-        scanState.pendingResults = {}
-        scanState.retryQueue = {}
-        scanState.retryPass = 0
-        scanState.retryWaitUntil = 0
-        scanState.batchIndex = 0
-        scanState.pendingQuery = nil
-        scanState.pendingMore = false
-        scanState.pendingBuyItem = nil
-        scanState.pendingInspectItem = nil
+        ResetScanState()
         for _, it in ipairs(AGS.RawResults) do
             it.readyAuctionID = nil
             it.readyBuyoutAmount = nil
@@ -1545,57 +1783,103 @@ f:SetScript("OnEvent", function(self, event, ...)
         if not AGS.IsScanning then return end
         local addedResults = ...
         QueueBrowseBatch(addedResults)
+    elseif event == "GET_ITEM_INFO_RECEIVED" then
+        local itemID = ...
+        if itemID and #scanState.pendingHyperlinkItems > 0 then
+            for i = #scanState.pendingHyperlinkItems, 1, -1 do
+                local item = scanState.pendingHyperlinkItems[i]
+                if item and item.itemID == itemID and item.pendingHyperlink and not item.resolvedItemLink then
+                    if ApplyResolvedItemLink(item, item.pendingHyperlink) then
+                        table.remove(scanState.pendingHyperlinkItems, i)
+                        OnItemResolved(item)
+                    end
+                end
+            end
+        end
     elseif event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
-        if not AGS.IsScanning or scanState.phase ~= SCAN_STATE_THROTTLED then return end
-        if scanState.pendingQuery then
-            DispatchBrowseOrWait(scanState.pendingQuery)
-        elseif scanState.pendingMore then
-            DispatchBrowseOrWait(nil)
+        if AGS.IsScanning and scanState.phase == SCAN_STATE_THROTTLED then
+            if scanState.pendingQuery then
+                DispatchBrowseOrWait(scanState.pendingQuery)
+            elseif scanState.pendingMore then
+                DispatchBrowseOrWait(nil)
+            end
+        elseif not AGS.IsScanning and (#scanState.resolveQueue > 0 or scanState.pendingResolveItem) then
+            scanState.resolveWaitUntil = math.min(scanState.resolveWaitUntil, GetTime() + 0.05)
         end
     elseif event == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then
-        if not AGS.IsScanning then return end
-        if scanState.phase == SCAN_STATE_BROWSING then
-            -- Re-queue dropped query/page when AH throttle clears
-            scanState.phase = SCAN_STATE_THROTTLED
-            if #scanState.pendingResults == 0 and #AGS.Results == 0 and scanState.lastQuery then
-                scanState.pendingQuery = scanState.lastQuery
-            else
-                scanState.pendingMore = true
+        if AGS.IsScanning then
+            if scanState.phase == SCAN_STATE_BROWSING then
+                -- Re-queue dropped query/page when AH throttle clears
+                scanState.phase = SCAN_STATE_THROTTLED
+                if #scanState.pendingResults == 0 and #AGS.Results == 0 and scanState.lastQuery then
+                    scanState.pendingQuery = scanState.lastQuery
+                else
+                    scanState.pendingMore = true
+                end
+                if AGS.UI then AGS.UI:SetStatus(L.STATUS_THROTTLE_RETRY or "AH throttled – retrying automatically...") end
             end
-            if AGS.UI then AGS.UI:SetStatus(L.STATUS_THROTTLE_RETRY or "AH throttled – retrying automatically...") end
+        elseif scanState.pendingResolveItem then
+            local dropped = scanState.pendingResolveItem
+            scanState.pendingResolveItem = nil
+            dropped._resolveRetries = (dropped._resolveRetries or 0) + 1
+            if dropped._resolveRetries <= 2 then
+                dropped.inspectQueried = false
+                table.insert(scanState.resolveQueue, 1, dropped)
+            else
+                dropped.inspectFailed = true
+            end
+            scanState.resolveWaitUntil = GetTime() + 0.6
+        elseif scanState.pendingInspectItem then
+            local dropped = scanState.pendingInspectItem
+            scanState.pendingInspectItem = nil
+            dropped.inspectQueried = false
         end
     elseif event == "AUCTION_HOUSE_BROWSE_FAILURE" then
         if not AGS.IsScanning then return end
-        AGS.IsScanning = false
-        scanState.phase = SCAN_STATE_IDLE
-        scanState.pendingQuery = nil
-        scanState.pendingMore = false
+        ResetScanState()
         if AGS.UI then AGS.UI:SetStatus(L.STATUS_BROWSE_FAILED or "Auction House browse failed. Wait a moment and retry.") end
     elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
         local itemKey = ...
         local pendingBuy = scanState.pendingBuyItem
         local pendingInspect = scanState.pendingInspectItem
+        local pendingResolve = scanState.pendingResolveItem
         local buyMatches = pendingBuy and ItemKeysMatch(itemKey, pendingBuy.itemKey)
         local inspectMatches = pendingInspect and ItemKeysMatch(itemKey, pendingInspect.itemKey)
+        local resolveMatches = pendingResolve and ItemKeysMatch(itemKey, pendingResolve.itemKey)
 
-        local numResults = (buyMatches or inspectMatches) and C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
+        local numResults = (buyMatches or inspectMatches or resolveMatches) and C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
         local firstInfo = (numResults and numResults > 0) and C_AuctionHouse.GetItemSearchResultInfo(itemKey, 1) or nil
+
+        if resolveMatches then
+            scanState.pendingResolveItem = nil
+            scanState.resolveWaitUntil = GetTime() + 0.12
+            if firstInfo and firstInfo.itemLink then
+                if ApplyResolvedItemLink(pendingResolve, firstInfo.itemLink) then
+                    OnItemResolved(pendingResolve)
+                end
+            else
+                pendingResolve.inspectFailed = true
+            end
+            UpdateResolveStatus()
+        end
 
         if inspectMatches then
             scanState.pendingInspectItem = nil
             if firstInfo and firstInfo.itemLink then
-                ApplyResolvedItemLink(pendingInspect, firstInfo.itemLink)
-                if AGS.UI then
-                    if AGS.UI.UpdateResults then AGS.UI:UpdateResults() end
-                    if AGS.UI.RefreshTooltipForItem then AGS.UI:RefreshTooltipForItem(pendingInspect) end
+                if ApplyResolvedItemLink(pendingInspect, firstInfo.itemLink) then
+                    OnItemResolved(pendingInspect)
                 end
+            else
+                pendingInspect.inspectFailed = true
             end
         end
 
         if buyMatches then
             scanState.pendingBuyItem = nil
             if firstInfo and firstInfo.itemLink then
-                ApplyResolvedItemLink(pendingBuy, firstInfo.itemLink)
+                if ApplyResolvedItemLink(pendingBuy, firstInfo.itemLink) then
+                    OnItemResolved(pendingBuy)
+                end
             end
             if firstInfo and firstInfo.auctionID and firstInfo.buyoutAmount and firstInfo.buyoutAmount > 0 then
                 pendingBuy.readyAuctionID = firstInfo.auctionID

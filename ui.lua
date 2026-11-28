@@ -1112,12 +1112,8 @@ local resultScrollFrame
 local resultScrollChild
 
 local function NeedsStatsInspect(item)
-    if not item or not item.itemKey or item.resolvedItemLink then return false end
-    local p = item.parsed
-    if p and p.hasRandomEnchant then return true end
-    local missingStats = not p or (next(p.stats) == nil and #p.effects == 0)
-    if missingStats and ((item.itemKey.itemSuffix and item.itemKey.itemSuffix ~= 0) or (item.quality or 0) >= 2) then
-        return true
+    if AGS.NeedsStatsInspect then
+        return AGS.NeedsStatsInspect(item)
     end
     return false
 end
@@ -1361,7 +1357,14 @@ local function PopulateCard(card, item)
     local r, g, b = GetQualityRGB(item.quality)
     card.qStrip:SetVertexColor(r, g, b)
     card.nameText:SetWidth(0)
-    card.nameText:SetText(item.link or item.name)
+    local displayName = item.link or item.name
+    if not item.resolvedItemLink and item.name and item.link then
+        local linkLabel = string.match(item.link, "|h%[(.-)%]|h")
+        if linkLabel and #item.name > #linkLabel then
+            displayName = "[" .. item.name .. "]"
+        end
+    end
+    card.nameText:SetText(displayName)
     card.nameText:SetTextColor(r, g, b)
 
     -- Pawn Upgrade Badge anchored tight to item name and clamped clear of price column
