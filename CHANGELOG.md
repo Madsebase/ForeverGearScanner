@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.4.0
+
+### New Features
+- **Added an Expand / Collapse button** in the top-right bar so you can stretch the Auction House list down toward the bottom of your screen to view more items at once, while keeping the bottom Auction House tabs visible. The window automatically returns to its normal size when you collapse it, switch tabs, or close the Auction House.
+- **Added a 4-page Quick Guide (`?` button)** in the top-right bar with illustrated diagrams explaining gear filtering, Full AH Scans for random-enchant items, sort pills and Pawn upgrades, and safe 2-step buyouts.
+- **Added a dedicated Wands option** directly inside the `Slot` menu so you can search specifically for Wands without Guns or Crossbows mixed in.
+
+### Improvements
+- **Changed the Full AH Scan button and progress display:** Renamed **Full Gear Scan** to **Full AH Scan**, moved it into the top-right header bar to free up filter sidebar space, and embedded a live progress bar right inside the button.
+- **Changed the Search button label** from **Search AH** to **Search**.
+- **Improved the top Sort bar:** Restyled sort buttons to match the card stat pills, automatically added clickable sort pills for every stat filter you search with, and made the sort bar expand vertically when extra stat pills wrap onto another row.
+- **Improved Full AH Scan progress tracking:** Progress now advances smoothly across scanning and item-detail loading instead of freezing at 99% near the end.
+
+### Bug Fixes
+- **Fixed a bug where** the stat filter suggestion menu could stay open on screen after clicking Search, Clear Filters, removing a stat row, or switching Auction House tabs.
+
+### Update Notes
+- Restart World of Warcraft once after updating (instead of only using `/reload`) so the game loads the new Expand icon and Quick Guide illustrations.
+
 ## v1.3.0
 
 - **Added a Full Gear Scan button** so you can snapshot all Auction House equipment once and get instant stat filtering and Pawn upgrade scores on random-enchant gear (such as *"of the Owl"* or *"of the Tiger"*).

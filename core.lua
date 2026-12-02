@@ -252,6 +252,7 @@ local function CanonicalizeStatName(rawName)
     end
     return lower
 end
+AGS.CanonicalizeStatName = CanonicalizeStatName
 
 -- Ordered most-specific first so combined lines aren't swallowed by generic rules
 local EQUIP_STAT_RULES = {
@@ -996,7 +997,12 @@ local function PassesBaseFilter(item, ignoreUpgradesOnly)
 
     -- Slot filter
     if fl.invTypeFilter and fl.invTypeFilter ~= "" then
-        if fl.invTypeFilter == "INVTYPE_CHEST" then
+        if fl.invTypeFilter == "SLOT_WAND" then
+            local wandSub = Enum.ItemWeaponSubclass and Enum.ItemWeaponSubclass.Wand
+            if item.classID ~= Enum.ItemClass.Weapon or (wandSub and item.subClassID ~= wandSub) then
+                return false
+            end
+        elseif fl.invTypeFilter == "INVTYPE_CHEST" then
             if itemSlot ~= "INVTYPE_CHEST" and itemSlot ~= "INVTYPE_ROBE" then return false end
         elseif fl.invTypeFilter == "INVTYPE_RANGED" then
             if itemSlot ~= "INVTYPE_RANGED" and itemSlot ~= "INVTYPE_RANGEDRIGHT" then return false end
@@ -1714,6 +1720,16 @@ local function BuildClassFilters()
     local invEnum = fl.invTypeFilter ~= "" and INVTYPE_TO_ENUM[fl.invTypeFilter] or nil
     local filters = {}
 
+    if fl.invTypeFilter == "SLOT_WAND" then
+        local wandSub = (Enum.ItemWeaponSubclass and Enum.ItemWeaponSubclass.Wand) or 19
+        table.insert(filters, {
+            classID = Enum.ItemClass.Weapon,
+            subClassID = wandSub,
+            inventoryType = Enum.InventoryType and Enum.InventoryType.IndexRangedrightType or nil,
+        })
+        return filters
+    end
+
     if invEnum then
         -- Match Blizzard/TSM special slot rules
         if invEnum == Enum.InventoryType.IndexChestType or invEnum == Enum.InventoryType.IndexRobeType then
@@ -1860,14 +1876,30 @@ local function ResetScanState()
     scanState.inspectSentTime = 0
     scanState.activePurchase = nil
     scanState.replicateTotal = 0
+    scanState.replicateExpectedTotal = 0
     scanState.replicateIndex = 0
     scanState.replicateRetryQueue = {}
     scanState.replicateRetryNext = {}
     scanState.replicateRetryIndex = 1
     scanState.replicateRetryPass = 0
     scanState.replicateRetryWaitUntil = 0
+    scanState.replicateRetryInitial = 0
+    scanState.replicateRetryResolved = 0
     scanState.replicateGearCount = 0
+    scanState.fullScanMaxPct = 0
     ResetResolveState()
+    if AGS.UI and AGS.UI.SetFullScanProgress then
+        AGS.UI:SetFullScanProgress(false, 0)
+    end
+end
+
+local function ReportFullScanProgress(pct, statusText)
+    local p = math.max(scanState.fullScanMaxPct or 0, math.min(99, math.floor(pct or 0)))
+    scanState.fullScanMaxPct = p
+    if AGS.UI then
+        if AGS.UI.SetFullScanProgress then AGS.UI:SetFullScanProgress(true, p) end
+        if statusText and AGS.UI.SetStatus then AGS.UI:SetStatus(statusText) end
+    end
 end
 
 function AGS:StartFullScan()
@@ -1883,9 +1915,7 @@ function AGS:StartFullScan()
     scanState.lastRequestTime = GetTime()
     scanState.replicateGearCount = 0
 
-    if self.UI and self.UI.SetStatus then
-        self.UI:SetStatus(L.STATUS_FULL_SCAN_WAIT or "Waiting for Auction House full item list...")
-    end
+    ReportFullScanProgress(5, L.STATUS_FULL_SCAN_WAIT or "Waiting for Auction House full item list...")
     C_AuctionHouse.ReplicateItems()
     return true
 end
@@ -2257,13 +2287,19 @@ local function FinishFullReplicateScan()
     end
     local rc = memoryRealmCache or GetRealmCache()
     rc.scanTime = GetNowEpoch()
+    if (scanState.replicateTotal or 0) > 0 then
+        rc.lastReplicateTotal = scanState.replicateTotal
+    end
     local cachedTotal = AGS:GetSnapshotInfo()
     local added = scanState.replicateGearCount or 0
     AGS.IsFullScanning = false
     scanState.phase = SCAN_STATE_IDLE
     scanState.replicateRetryQueue = {}
-    if AGS.UI and AGS.UI.SetStatus and not AGS.IsScanning then
-        AGS.UI:SetStatus(string.format(L.STATUS_FULL_SCAN_DONE or "Full gear scan ready (%d items cached, %d total). Click Search AH.", added, cachedTotal))
+    if AGS.UI then
+        if AGS.UI.SetFullScanProgress then AGS.UI:SetFullScanProgress(false, 0) end
+        if AGS.UI.SetStatus and not AGS.IsScanning then
+            AGS.UI:SetStatus(string.format(L.STATUS_FULL_SCAN_DONE or "Full AH scan ready (%d items cached, %d total). Click Search.", added, cachedTotal))
+        end
     end
 end
 
@@ -2287,7 +2323,7 @@ local function ProcessReplicateIndices(now)
         for idx = startIdx, endIdx do
             local info = { getInfo(idx) }
             local itemID = info[17]
-            if itemID and IsEquipmentItem(itemID) then
+            if itemID and IsEquipmentItem(itemID) and (not C_Item or not C_Item.DoesItemExistByID or C_Item.DoesItemExistByID(itemID)) then
                 local link = getLink(idx)
                 local hasAll = info[18]
                 local buyout = info[10] or 0
@@ -2304,13 +2340,16 @@ local function ProcessReplicateIndices(now)
             end
         end
         scanState.replicateIndex = endIdx + 1
-        if AGS.UI and AGS.UI.SetStatus then
-            local pct = math.min(99, math.floor((scanState.replicateIndex / math.max(1, scanState.replicateTotal)) * 100))
-            local tmpl = L.STATUS_FULL_SCAN_PROCESS or "Caching equipment... (%d / %d, %d gear)"
-            AGS.UI:SetStatus(string.format("%d%% – " .. tmpl, pct, scanState.replicateIndex, scanState.replicateTotal, scanState.replicateGearCount))
-        end
+        local denom = math.max(scanState.replicateTotal, scanState.replicateExpectedTotal or 0, 1)
+        local pct = 5 + math.floor((scanState.replicateIndex / denom) * 55)
+        ReportFullScanProgress(pct, string.format("%d%% – " .. (L.STATUS_FULL_SCAN_PROCESS or "Caching equipment... (%d / %d, %d gear)"), pct, scanState.replicateIndex, denom, scanState.replicateGearCount))
         if scanState.replicateIndex >= scanState.replicateTotal and #scanState.replicateRetryQueue > 0 then
+            if (scanState.replicateRetryInitial or 0) == 0 then
+                scanState.replicateRetryInitial = #scanState.replicateRetryQueue
+                scanState.replicateRetryResolved = 0
+            end
             scanState.replicateRetryWaitUntil = now + 0.25
+            ReportFullScanProgress(60, string.format("60%% – " .. (L.STATUS_FULL_SCAN_RESOLVE or "Loading item details... (%d / %d, %d gear)"), 0, scanState.replicateRetryInitial, scanState.replicateGearCount))
         elseif scanState.replicateIndex >= scanState.replicateTotal then
             FinishFullReplicateScan()
         end
@@ -2324,10 +2363,6 @@ local function ProcessReplicateIndices(now)
         local startIdx = scanState.replicateRetryIndex or 1
         if startIdx == 1 then
             scanState.replicateRetryNext = {}
-            if AGS.UI and AGS.UI.SetStatus then
-                local tmpl = L.STATUS_FULL_SCAN_PROCESS or "Caching equipment... (%d / %d, %d gear)"
-                AGS.UI:SetStatus(string.format("99%% – " .. tmpl, scanState.replicateTotal, scanState.replicateTotal, scanState.replicateGearCount))
-            end
         end
         local remaining = scanState.replicateRetryNext
         local endIdx = math.min(startIdx + 499, #retryQueue)
@@ -2336,13 +2371,19 @@ local function ProcessReplicateIndices(now)
             local info = { getInfo(entry.idx) }
             local link = getLink(entry.idx)
             if link and link ~= "" and info[18] ~= false then
+                scanState.replicateRetryResolved = (scanState.replicateRetryResolved or 0) + 1
                 if RecordCachedLink(entry.itemID, link, entry.ilvl, entry.buyout, entry.name) then
                     scanState.replicateGearCount = scanState.replicateGearCount + 1
                 end
-            else
+            elseif not (C_Item and C_Item.DoesItemExistByID and not C_Item.DoesItemExistByID(entry.itemID)) then
                 table.insert(remaining, entry)
             end
         end
+        local initN = math.max(1, scanState.replicateRetryInitial or #retryQueue)
+        local resolvedFrac = (scanState.replicateRetryResolved or 0) / initN
+        local passFrac = ((scanState.replicateRetryPass or 0) + (endIdx / math.max(1, #retryQueue))) / 4
+        local pct = 60 + math.floor(math.min(1, math.max(resolvedFrac, passFrac * 0.92)) * 38)
+        ReportFullScanProgress(pct, string.format("%d%% – " .. (L.STATUS_FULL_SCAN_RESOLVE or "Loading item details... (%d / %d, %d gear)"), pct, scanState.replicateRetryResolved or 0, initN, scanState.replicateGearCount))
         if endIdx < #retryQueue then
             scanState.replicateRetryIndex = endIdx + 1
             return
@@ -2416,13 +2457,17 @@ local function TryHookAuctionator()
 end
 
 local function BeginReplicateProcess(total)
+    local rc = memoryRealmCache or GetRealmCache()
     scanState.replicateTotal = total
+    scanState.replicateExpectedTotal = math.max(total, (rc and rc.lastReplicateTotal) or 0)
     scanState.replicateIndex = 0
     scanState.replicateRetryQueue = {}
     scanState.replicateRetryNext = {}
     scanState.replicateRetryIndex = 1
     scanState.replicateRetryPass = 0
     scanState.replicateRetryWaitUntil = 0
+    scanState.replicateRetryInitial = 0
+    scanState.replicateRetryResolved = 0
     scanState.phase = SCAN_STATE_REPLICATE_PROCESS
 end
 
@@ -2441,7 +2486,10 @@ local function OnUpdate(self, elapsed)
                 else
                     AGS.IsFullScanning = false
                     scanState.phase = SCAN_STATE_IDLE
-                    if AGS.UI then AGS.UI:SetStatus(L.STATUS_FULL_SCAN_FAILED or "Full gear scan timed out or on cooldown. Use Search AH or retry.") end
+                    if AGS.UI then
+                        if AGS.UI.SetFullScanProgress then AGS.UI:SetFullScanProgress(false, 0) end
+                        if AGS.UI.SetStatus then AGS.UI:SetStatus(L.STATUS_FULL_SCAN_FAILED or "Full AH scan timed out or on cooldown. Use Search or retry.") end
+                    end
                 end
             end
         elseif scanState.phase == SCAN_STATE_REPLICATE_PROCESS then
@@ -2617,6 +2665,9 @@ f:SetScript("OnEvent", function(self, event, ...)
         InitAuctionHouseSession()
     elseif event == "AUCTION_HOUSE_CLOSED" then
         ResetScanState()
+        if AGS.UI and AGS.UI.RestoreExpandedHeight then
+            AGS.UI:RestoreExpandedHeight()
+        end
         for _, it in ipairs(AGS.RawResults) do
             it.readyAuctionID = nil
             it.readyBuyoutAmount = nil
@@ -2629,6 +2680,7 @@ f:SetScript("OnEvent", function(self, event, ...)
             BeginReplicateProcess(total)
         elseif total > (scanState.replicateTotal or 0) then
             scanState.replicateTotal = total
+            scanState.replicateExpectedTotal = math.max(scanState.replicateExpectedTotal or 0, total)
         end
     elseif event == "ITEM_KEY_ITEM_INFO_RECEIVED" then
         if AGS.IsScanning and scanState.phase == SCAN_STATE_PROCESSING and scanState.retryWaitUntil > 0 then

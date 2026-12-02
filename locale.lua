@@ -92,8 +92,9 @@ local UI_STRINGS = {
         CHK_USABLE = "Usable Only",
         CHK_PAWN = "Pawn Upgrades Only",
         BTN_ADD_STAT = "+ Add Stat Filter",
-        BTN_FULL_SCAN = "Full Gear Scan",
-        BTN_SEARCH = "Search AH",
+        BTN_FULL_SCAN = "Full AH Scan",
+        BTN_FULL_SCAN_PCT = "Scanning %d%%",
+        BTN_SEARCH = "Search",
         BTN_CLEAR = "Clear Filters",
         OPT_ANY = "Any",
         OPT_ANY_EQUIP = "Any Equipment",
@@ -106,7 +107,7 @@ local UI_STRINGS = {
         SORT_PAWN = "Pawn %",
         SORT_NAME = "Name",
         SORT_SUMMARY = "%d results  •  Sort: %s%s",
-        EMPTY_INITIAL = "Select filters on the left and click Search AH.",
+        EMPTY_INITIAL = "Select filters on the left and click Search.",
         EMPTY_NONE = "No matching gear found. Try broadening your filters.",
         STATUS_READY = "Ready.",
         STATUS_AH_UNAVAILABLE = "Auction House API unavailable.",
@@ -149,14 +150,31 @@ local UI_STRINGS = {
         TT_LOADING_STATS = "Loading item stats...",
         STATUS_FULL_SCAN_WAIT = "Waiting for Auction House full item list...",
         STATUS_FULL_SCAN_PROCESS = "Caching equipment... (%d / %d, %d gear)",
-        STATUS_FULL_SCAN_DONE = "Full gear scan ready (%d items cached, %d total). Click Search AH.",
+        STATUS_FULL_SCAN_RESOLVE = "Loading item details... (%d / %d, %d gear)",
+        STATUS_FULL_SCAN_DONE = "Full AH scan ready (%d items cached, %d total). Click Search.",
         STATUS_FULL_SCAN_AUCTIONATOR = "Captured %d gear items from Auctionator scan.",
-        STATUS_FULL_SCAN_FAILED = "Full gear scan timed out or on cooldown. Use Search AH or retry.",
-        TT_FULL_SCAN_TITLE = "Full Equipment Scan",
-        TT_FULL_SCAN_BODY = "Scans all AH equipment once so random-enchant stats match instantly on Search AH. Also captures Auctionator Full Scans automatically.",
+        STATUS_FULL_SCAN_FAILED = "Full AH scan timed out or on cooldown. Use Search or retry.",
+        TT_FULL_SCAN_TITLE = "Full AH Scan",
+        TT_FULL_SCAN_BODY = "Scans the whole Auction House once so gear with random stats (such as 'of the Owl') matches your Search filters right away. If you run a Full Scan in Auctionator, this updates automatically too.",
         TT_FULL_SCAN_CACHED = "Cached snapshot: %d gear links (%s ago)",
         TT_FULL_SCAN_CACHED_NO_TIME = "Cached snapshot: %d gear links",
         TT_FULL_SCAN_EMPTY = "Cached snapshot: None yet",
+        TT_EXPAND = "Expand list to bottom of screen",
+        TT_COLLAPSE = "Restore default window height",
+        TT_GUIDE = "Open quick guide",
+        GUIDE_TITLE = "Forever Gear Scanner – Quick Guide",
+        GUIDE_PREV = "Previous",
+        GUIDE_NEXT = "Next",
+        GUIDE_CLOSE = "Close",
+        GUIDE_PAGE = "Page %d / %d",
+        GUIDE_P1_TITLE = "1. Pick Gear Slot, Budget, and Stats",
+        GUIDE_P1_BODY = "• Use Type Filters to narrow down Weapon or Armor, and pick Wands right inside the Slot menu.\n• Set Req Level, Max price (gold/silver/copper), and Usable Only to hide gear you cannot equip.\n• Click + Add Stat Filter to search for specific stats (such as Spell Power or Spirit), then click Search.",
+        GUIDE_P2_TITLE = "2. Find \"of the Owl\" & Random-Stat Gear",
+        GUIDE_P2_BODY = "• Normal AH searches do not show rolled stats on green random-enchant items until you hover them.\n• Click Full AH Scan in the top bar once (watch the % fill bar on the button) to save every listed gear piece.\n• After that, Search filters random stats right away. Already use Auctionator? Running a Full Scan there updates this automatically.",
+        GUIDE_P3_TITLE = "3. Sort Pills & Pawn Upgrades",
+        GUIDE_P3_BODY = "• Click any pill in the top Sort bar (Price, Pawn %, Name, or any stat you searched for) to sort highest or lowest.\n• On any item card, Left-click a stat pill to sort by it, or Right-click a pill to add it as a filter.\n• If Pawn is installed, turn on Pawn Upgrades Only and pick your Spec to spotlight real upgrades.",
+        GUIDE_P4_TITLE = "4. Safe 2-Step Buyout & Taller Window",
+        GUIDE_P4_BODY = "• Click Buyout once to check the exact live auction price and item variant; the button turns green as Confirm Buy.\n• Click Confirm Buy to purchase that exact item – you never accidentally buy a different suffix or old price.\n• Need to browse more items at once? Click the Expand arrow icon in the top-right bar to stretch the list to the bottom of your screen.",
     },
     deDE = {
         TAB_SHORT = "Gear Scanner",
@@ -1234,10 +1252,20 @@ local FALLBACK_INVTYPE_NAMES = {
     INVTYPE_WEAPONOFFHAND = "Off Hand", INVTYPE_HOLDABLE = "Held in Off-Hand",
     INVTYPE_RANGED = "Ranged", INVTYPE_RANGEDRIGHT = "Ranged",
     INVTYPE_THROWN = "Thrown", INVTYPE_RELIC = "Relic", INVTYPE_TABARD = "Tabard",
+    SLOT_WAND = "Wand",
 }
 
 function AGS.GetSlotLabel(equipSlot)
     if not equipSlot or equipSlot == "" then return "" end
+    if equipSlot == "SLOT_WAND" then
+        if C_Item and C_Item.GetItemSubClassInfo and Enum and Enum.ItemClass and Enum.ItemWeaponSubclass and Enum.ItemWeaponSubclass.Wand then
+            local wandName = C_Item.GetItemSubClassInfo(Enum.ItemClass.Weapon, Enum.ItemWeaponSubclass.Wand)
+            if type(wandName) == "string" and wandName ~= "" then
+                return wandName
+            end
+        end
+        return FALLBACK_INVTYPE_NAMES.SLOT_WAND
+    end
     local globalName = _G[equipSlot]
     if equipSlot == "INVTYPE_SHIELD" then
         -- Blizzard sets both INVTYPE_SHIELD and INVTYPE_WEAPONOFFHAND to "Off Hand" on Forever/Retail;

@@ -71,6 +71,7 @@ local WEAPON_SLOTS = {
     { invtype = "INVTYPE_WEAPONMAINHAND" },
     { invtype = "INVTYPE_WEAPONOFFHAND" },
     { invtype = "INVTYPE_RANGED" },
+    { invtype = "SLOT_WAND" },
     { invtype = "INVTYPE_THROWN" },
 }
 
@@ -93,9 +94,10 @@ do
         for _, key in ipairs({ "Axe2H", "Mace2H", "Polearm", "Sword2H", "Staff", "Fishingpole" }) do
             if WS[key] ~= nil then WEAPON_SUBCLASS_SLOTS[WS[key]] = MakeSlotList("INVTYPE_2HWEAPON") end
         end
-        for _, key in ipairs({ "Bows", "Guns", "Crossbow", "Wand" }) do
+        for _, key in ipairs({ "Bows", "Guns", "Crossbow" }) do
             if WS[key] ~= nil then WEAPON_SUBCLASS_SLOTS[WS[key]] = MakeSlotList("INVTYPE_RANGED") end
         end
+        if WS.Wand ~= nil then WEAPON_SUBCLASS_SLOTS[WS.Wand] = MakeSlotList("SLOT_WAND") end
         if WS.Thrown ~= nil then WEAPON_SUBCLASS_SLOTS[WS.Thrown] = MakeSlotList("INVTYPE_THROWN") end
     end
 end
@@ -140,12 +142,13 @@ end
 
 local WEAPON_SLOT_SET = {
     INVTYPE_WEAPON = true, INVTYPE_2HWEAPON = true, INVTYPE_WEAPONMAINHAND = true,
-    INVTYPE_WEAPONOFFHAND = true, INVTYPE_RANGED = true, INVTYPE_THROWN = true,
+    INVTYPE_WEAPONOFFHAND = true, INVTYPE_RANGED = true, SLOT_WAND = true, INVTYPE_THROWN = true,
 }
 
 local ZERO_ARMOR_SLOTS = {
     INVTYPE_NECK = true, INVTYPE_FINGER = true, INVTYPE_TRINKET = true,
     INVTYPE_HOLDABLE = true, INVTYPE_RELIC = true, INVTYPE_BODY = true, INVTYPE_TABARD = true,
+    SLOT_WAND = true,
 }
 
 local PREDEFINED_STATS = {
@@ -250,12 +253,17 @@ local editWeaponMin, editWeaponMax, editDpsMin, editDpsMax, editSpeedMin, editSp
 local editArmorMin, editArmorMax
 local editReqLevelMin, editReqLevelMax
 local checkUsableOnly, checkPawnUpgrades, editBuyoutGold, editBuyoutSilver, editBuyoutCopper
-local btnFullScan, btnSearch, btnClear, txtStatus
+local btnFullScan, btnSearch, btnClear, txtStatus, btnExpand, btnGuide, guideFrame
 local statContainer
 local sortBar, sortActiveText, emptyText
 local sortButtons = {}
+local sortBarHeight = 26
+local isExpanded = false
+local savedAHHeight = nil
+local expandFallback = false
 local hasSearched = false
 local hoveredIconBtn, hoveredCard
+local UpdateSortBar
 
 ---------------------------------------------------------------------------
 -- Autocomplete Popup
@@ -329,15 +337,16 @@ local function ShowAutoComplete(targetEditBox)
         if not btn then
             btn = CreateFrame("Button", nil, pop.sChild)
             btn:SetHeight(18)
-            local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            txt:SetPoint("LEFT", 4, 0)
-            btn.txt = txt
 
             local bg = btn:CreateTexture(nil, "BACKGROUND")
             bg:SetAllPoints()
             bg:SetColorTexture(0.2, 0.2, 0.2, 0.5)
             bg:Hide()
             btn.bg = bg
+
+            local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            txt:SetPoint("LEFT", 4, 0)
+            btn.txt = txt
 
             btn:SetScript("OnEnter", function(s) s.bg:Show() end)
             btn:SetScript("OnLeave", function(s) s.bg:Hide() end)
@@ -972,6 +981,7 @@ local function AddStatFilterRow(statText, minVal, maxVal)
     btnRemove:SetPoint("TOPLEFT", 176, 0)
     btnRemove:SetText("X")
     btnRemove:SetScript("OnClick", function()
+        if autoCompleteFrame then autoCompleteFrame:Hide() end
         row:Hide()
         UnregisterEditBoxTabNav(editStat)
         UnregisterEditBoxTabNav(editMin)
@@ -1055,6 +1065,11 @@ local function ClearFilters()
     statFilterRows = {}
     LayoutStatFilters()
     SyncCascadeControls()
+    if autoCompleteFrame then autoCompleteFrame:Hide() end
+    if AGS.SortKey ~= "buyout" and AGS.SortKey ~= "pawn" and AGS.SortKey ~= "name" then
+        AGS.SortKey = "buyout"
+        AGS.SortDescending = false
+    end
     if SyncFiltersFromUI then SyncFiltersFromUI() end
 end
 
@@ -1101,6 +1116,7 @@ SyncFiltersFromUI = function()
             })
         end
     end
+    if UpdateSortBar then UpdateSortBar() end
 end
 
 ---------------------------------------------------------------------------
@@ -1494,25 +1510,24 @@ local function GetVisibleCardCount()
     return math.max(1, math.floor((h - 5) / CARD_HEIGHT))
 end
 
-local function UpdateSortBar()
+local RefreshVisibleCards
+local updatingSortBar = false
+
+local function GetOrCreateSortPill(index)
+    if sortButtons[index] then return sortButtons[index] end
+    local btn = CreateFrame("Button", nil, sortBar, BACKDROP_TEMPLATE)
+    ApplyBackdrop(btn, EDITBOX_BACKDROP, 0.12, 0.12, 0.12, 1, 0.35, 0.35, 0.35, 1)
+    local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    txt:SetPoint("CENTER", 0, 0)
+    if txt.SetWordWrap then txt:SetWordWrap(false) end
+    btn.text = txt
+    sortButtons[index] = btn
+    return btn
+end
+
+UpdateSortBar = function()
     if not sortBar then return end
     local dirArrow = AGS.SortDescending and " v" or " ^"
-    for _, btn in ipairs(sortButtons) do
-        local isActive = (AGS.SortKey == btn.sortKey)
-        if btn.SetBackdropBorderColor then
-            if isActive then
-                btn:SetBackdropBorderColor(0.85, 0.75, 0.2, 1)
-            else
-                btn:SetBackdropBorderColor(0.3, 0.3, 0.3, 1)
-            end
-        end
-        btn.text:SetText(btn.baseLabel .. (isActive and dirArrow or ""))
-        if isActive then
-            btn.text:SetTextColor(1, 0.85, 0.2)
-        else
-            btn.text:SetTextColor(0.8, 0.8, 0.8)
-        end
-    end
 
     if sortActiveText then
         local count = AGS.Results and #AGS.Results or 0
@@ -1524,18 +1539,6 @@ local function UpdateSortBar()
         end
         sortActiveText:SetText(string.format(L.SORT_SUMMARY or "%d results  •  Sort: %s%s", count, sortName, dirArrow))
     end
-end
-
-local function CreateSortBar(parent)
-    local bar = CreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
-    bar:SetPoint("TOPLEFT", 5, -5)
-    bar:SetPoint("TOPRIGHT", -5, -5)
-    bar:SetHeight(24)
-    ApplyBackdrop(bar, EDITBOX_BACKDROP, 0.08, 0.08, 0.08, 0.95, 0.22, 0.22, 0.22, 1)
-
-    local lbl = bar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    lbl:SetPoint("LEFT", 8, 0)
-    lbl:SetText(L.SORT_PREFIX or "Sort:")
 
     local defs = {
         { key = "buyout", label = L.SORT_PRICE or "Price" },
@@ -1545,32 +1548,100 @@ local function CreateSortBar(parent)
         table.insert(defs, 2, { key = "pawn", label = L.SORT_PAWN or "Pawn %" })
     end
 
-    sortButtons = {}
-    local x = math.max(42, (lbl:GetStringWidth() or 30) + 14)
-    for _, def in ipairs(defs) do
-        local btn = CreateFrame("Button", nil, bar, BACKDROP_TEMPLATE)
-        btn:SetPoint("LEFT", x, 0)
-        btn:SetHeight(18)
-        ApplyBackdrop(btn, EDITBOX_BACKDROP, 0.14, 0.14, 0.14, 1, 0.3, 0.3, 0.3, 1)
+    local seenStats = {}
+    for _, sf in ipairs((AGS.Filters and AGS.Filters.stats) or {}) do
+        if sf.name and sf.name ~= "" then
+            local canon = AGS.CanonicalizeStatName and AGS.CanonicalizeStatName(sf.name) or string.lower(sf.name)
+            if canon ~= "" and not seenStats[canon] then
+                seenStats[canon] = true
+                table.insert(defs, { key = canon, label = FormatStatLabel(canon), isStat = true })
+            end
+        end
+    end
 
-        local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        txt:SetPoint("CENTER", 0, 0)
-        txt:SetText(def.label)
-        btn.text = txt
+    for _, btn in ipairs(sortButtons) do btn:Hide() end
+
+    local barW = sortBar:GetWidth()
+    if not barW or barW <= 0 then
+        barW = rightPanel and (rightPanel:GetWidth() - 10) or 490
+    end
+    if not barW or barW <= 0 then barW = 490 end
+
+    local startX = sortBar.prefixEndX or 42
+    local summaryW = sortActiveText and ((sortActiveText:GetStringWidth() or 100) + 18) or 130
+    local row1MaxX = math.max(startX + 120, barW - summaryW)
+    local rowNMaxX = math.max(180, barW - 8)
+
+    local row, x, y = 1, startX, -5
+    for idx, def in ipairs(defs) do
+        local btn = GetOrCreateSortPill(idx)
+        local isActive = (AGS.SortKey == def.key)
         btn.baseLabel = def.label
         btn.sortKey = def.key
+        btn.text:SetText(def.label .. (isActive and dirArrow or ""))
+        if isActive then
+            btn.text:SetTextColor(1, 0.85, 0.2)
+            if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(0.85, 0.75, 0.2, 1) end
+        elseif def.isStat then
+            btn.text:SetTextColor(0.85, 0.92, 1)
+            if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(0.3, 0.55, 0.75, 1) end
+        else
+            btn.text:SetTextColor(0.85, 0.85, 0.85)
+            if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(0.35, 0.35, 0.35, 1) end
+        end
 
-        local w = math.max(46, (txt:GetStringWidth() or 32) + 20)
-        btn:SetWidth(w)
+        local pw = math.max(42, (btn.text:GetStringWidth() or 30) + 14)
+        local maxRight = (row == 1) and row1MaxX or rowNMaxX
+        local minX = (row == 1) and startX or 8
+        if x > minX and (x + pw) > maxRight then
+            row = row + 1
+            x = 8
+            y = y - 20
+        end
+
+        btn:SetSize(pw, 16)
+        btn:ClearAllPoints()
+        btn:SetPoint("TOPLEFT", sortBar, "TOPLEFT", x, y)
         btn:SetScript("OnClick", function()
             if AGS.SetSort then AGS:SetSort(def.key) end
         end)
-        table.insert(sortButtons, btn)
-        x = x + w + 5
+        btn:Show()
+        x = x + pw + 5
     end
 
+    local newH = 6 + (row * 20)
+    sortBar:SetHeight(newH)
+    if resultScrollChild and newH ~= sortBarHeight then
+        sortBarHeight = newH
+        resultScrollChild:ClearAllPoints()
+        resultScrollChild:SetPoint("TOPLEFT", 5, -(sortBarHeight + 7))
+        resultScrollChild:SetPoint("BOTTOMRIGHT", -25, 5)
+        if not updatingSortBar and #AGS.Results > 0 and RefreshVisibleCards then
+            updatingSortBar = true
+            RefreshVisibleCards()
+            updatingSortBar = false
+        end
+    else
+        sortBarHeight = newH
+    end
+end
+
+local function CreateSortBar(parent)
+    local bar = CreateFrame("Frame", "FGS_SortBar", parent, BACKDROP_TEMPLATE)
+    bar:SetPoint("TOPLEFT", 5, -5)
+    bar:SetPoint("TOPRIGHT", -5, -5)
+    bar:SetHeight(sortBarHeight)
+    ApplyBackdrop(bar, EDITBOX_BACKDROP, 0.08, 0.08, 0.08, 0.95, 0.22, 0.22, 0.22, 1)
+
+    local lbl = bar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lbl:SetPoint("TOPLEFT", 8, -7)
+    lbl:SetText(L.SORT_PREFIX or "Sort:")
+
+    bar.prefixEndX = math.max(42, (lbl:GetStringWidth() or 30) + 14)
+    sortButtons = {}
+
     sortActiveText = bar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    sortActiveText:SetPoint("RIGHT", -8, 0)
+    sortActiveText:SetPoint("TOPRIGHT", -8, -7)
     sortActiveText:SetJustifyH("RIGHT")
 
     sortBar = bar
@@ -1589,7 +1660,7 @@ local function EnsureCardPool(needed)
     end
 end
 
-local function RefreshVisibleCards()
+RefreshVisibleCards = function()
     if not resultScrollFrame or not AGS.Results then return end
 
     local visibleCount = GetVisibleCardCount()
@@ -1629,7 +1700,7 @@ function UI:UpdateResults()
             if AGS.IsScanning then
                 emptyText:Hide()
             else
-                emptyText:SetText(hasSearched and (L.EMPTY_NONE or "No matching gear found. Try broadening your filters.") or (L.EMPTY_INITIAL or "Select filters on the left and click Search AH."))
+                emptyText:SetText(hasSearched and (L.EMPTY_NONE or "No matching gear found. Try broadening your filters.") or (L.EMPTY_INITIAL or "Select filters on the left and click Search."))
                 emptyText:Show()
             end
         end
@@ -1652,6 +1723,201 @@ function UI:RefreshTooltipForItem(item)
     end
 end
 
+local EXPAND_ICON = "Interface\\AddOns\\ForeverGearScanner\\Textures\\IconExpand.tga"
+local COLLAPSE_ICON = "Interface\\AddOns\\ForeverGearScanner\\Textures\\IconCollapse.tga"
+
+local function ToggleExpandHeight(forceCollapse)
+    if not AuctionHouseFrame then return end
+    if forceCollapse == true or isExpanded then
+        if savedAHHeight and not expandFallback then
+            if not (InCombatLockdown and InCombatLockdown()) then
+                AuctionHouseFrame:SetHeight(savedAHHeight)
+            end
+        end
+        if expandFallback and mainFrame then
+            mainFrame:ClearAllPoints()
+            mainFrame:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPLEFT", 15, -70)
+            mainFrame:SetPoint("BOTTOMRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", -15, 35)
+        end
+        savedAHHeight = nil
+        expandFallback = false
+        isExpanded = false
+        if btnExpand and btnExpand.icon then
+            btnExpand.icon:SetTexture(EXPAND_ICON)
+        end
+        return
+    end
+
+    local curH = (AuctionHouseFrame.GetHeight and AuctionHouseFrame:GetHeight()) or 540
+    local ahTop = AuctionHouseFrame.GetTop and AuctionHouseFrame:GetTop()
+    local targetH = ahTop and math.floor(ahTop - 46) or math.floor((((UIParent and UIParent.GetHeight and UIParent:GetHeight()) or 800)) - 96)
+    if targetH <= curH + 10 then return end
+
+    savedAHHeight = curH
+    if InCombatLockdown and InCombatLockdown() then
+        if mainFrame then
+            mainFrame:ClearAllPoints()
+            mainFrame:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPLEFT", 15, -70)
+            mainFrame:SetPoint("TOPRIGHT", AuctionHouseFrame, "TOPRIGHT", -15, -70)
+            mainFrame:SetHeight(math.max(400, targetH - 105))
+            expandFallback = true
+        end
+    else
+        AuctionHouseFrame:SetHeight(targetH)
+        expandFallback = false
+    end
+
+    isExpanded = true
+    if btnExpand and btnExpand.icon then
+        btnExpand.icon:SetTexture(COLLAPSE_ICON)
+    end
+end
+
+function UI:RestoreExpandedHeight()
+    ToggleExpandHeight(true)
+end
+
+function UI:SetFullScanProgress(active, pct)
+    if not btnFullScan then return end
+    if active then
+        local p = math.max(0, math.min(100, math.floor(pct or 0)))
+        if btnFullScan.progressFill then
+            local innerW = math.max(20, (btnFullScan:GetWidth() or 112) - 4)
+            btnFullScan.progressFill:SetWidth(math.max(2, math.floor(innerW * (p / 100))))
+            btnFullScan.progressFill:Show()
+        end
+        btnFullScan:SetText(string.format(L.BTN_FULL_SCAN_PCT or "Scanning %d%%", p))
+    else
+        if btnFullScan.progressFill then
+            btnFullScan.progressFill:Hide()
+        end
+        btnFullScan:SetText(L.BTN_FULL_SCAN or "Full AH Scan")
+    end
+end
+
+local GUIDE_PAGES = {
+    {
+        img = "Interface\\AddOns\\ForeverGearScanner\\Textures\\Guide_Search.tga",
+        titleKey = "GUIDE_P1_TITLE",
+        titleFb = "1. Pick Gear Slot, Budget, and Stats",
+        bodyKey = "GUIDE_P1_BODY",
+        bodyFb = "Use Type Filters to narrow down Weapon or Armor, and pick Wands right inside the Slot menu. Click Search when ready.",
+    },
+    {
+        img = "Interface\\AddOns\\ForeverGearScanner\\Textures\\Guide_FullScan.tga",
+        titleKey = "GUIDE_P2_TITLE",
+        titleFb = "2. Find \"of the Owl\" & Random-Stat Gear",
+        bodyKey = "GUIDE_P2_BODY",
+        bodyFb = "Click Full AH Scan in the top bar once to save every listed gear piece so random stats match your Search filters right away.",
+    },
+    {
+        img = "Interface\\AddOns\\ForeverGearScanner\\Textures\\Guide_SortPawn.tga",
+        titleKey = "GUIDE_P3_TITLE",
+        titleFb = "3. Sort Pills & Pawn Upgrades",
+        bodyKey = "GUIDE_P3_BODY",
+        bodyFb = "Click pills in the Sort bar to sort items, or Left/Right-click stat pills on item cards to sort or add filters.",
+    },
+    {
+        img = "Interface\\AddOns\\ForeverGearScanner\\Textures\\Guide_Buyout.tga",
+        titleKey = "GUIDE_P4_TITLE",
+        titleFb = "4. Safe 2-Step Buyout & Taller Window",
+        bodyKey = "GUIDE_P4_BODY",
+        bodyFb = "Click Buyout once to verify the exact live price, then Confirm Buy. Use the Expand icon in the top-right to view more rows.",
+    },
+}
+
+local function CreateGuideFrame()
+    if guideFrame then return guideFrame end
+
+    local anchor = AuctionHouseFrame or UIParent
+    local f = CreateFrame("Frame", "FGS_GuideFrame", anchor, BACKDROP_TEMPLATE)
+    f:SetSize(460, 396)
+    f:SetPoint("CENTER", anchor, "CENTER", 0, 0)
+    f:SetFrameStrata("DIALOG")
+    f:SetFrameLevel(100)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    if f.RegisterForDrag then f:RegisterForDrag("LeftButton") end
+    f:SetScript("OnDragStart", function(self) if self.StartMoving then self:StartMoving() end end)
+    f:SetScript("OnDragStop", function(self) if self.StopMovingOrSizing then self:StopMovingOrSizing() end end)
+    ApplyBackdrop(f, PANEL_BACKDROP, 0.06, 0.06, 0.08, 0.98, 0.45, 0.45, 0.48, 1)
+    local specialFrames = rawget and rawget(_G, "UISpecialFrames") or UISpecialFrames
+    if type(specialFrames) == "table" and table and table.insert then
+        table.insert(specialFrames, "FGS_GuideFrame")
+    end
+    f:Hide()
+
+    local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    header:SetPoint("TOPLEFT", 14, -12)
+    header:SetText(L.GUIDE_TITLE or "Forever Gear Scanner – Quick Guide")
+
+    local btnX = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    btnX:SetSize(22, 20)
+    btnX:SetPoint("TOPRIGHT", -10, -9)
+    btnX:SetText("X")
+    btnX:SetScript("OnClick", function() f:Hide() end)
+
+    local imgBox = CreateFrame("Frame", nil, f, BACKDROP_TEMPLATE)
+    imgBox:SetSize(432, 216)
+    imgBox:SetPoint("TOP", 0, -34)
+    ApplyBackdrop(imgBox, CARD_BACKDROP, 0.04, 0.04, 0.05, 1, 0.25, 0.25, 0.28, 1)
+
+    local tex = imgBox:CreateTexture(nil, "ARTWORK")
+    tex:SetPoint("TOPLEFT", 2, -2)
+    tex:SetPoint("BOTTOMRIGHT", -2, 2)
+
+    local pageTitle = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    pageTitle:SetPoint("TOPLEFT", 14, -258)
+    pageTitle:SetPoint("TOPRIGHT", -14, -258)
+    pageTitle:SetJustifyH("LEFT")
+
+    local pageBody = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    pageBody:SetPoint("TOPLEFT", 14, -276)
+    pageBody:SetPoint("BOTTOMRIGHT", -14, 42)
+    pageBody:SetJustifyH("LEFT")
+    pageBody:SetJustifyV("TOP")
+    if pageBody.SetWordWrap then pageBody:SetWordWrap(true) end
+
+    local pageNum = 1
+    local btnPrev = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    btnPrev:SetSize(84, 22)
+    btnPrev:SetPoint("BOTTOMLEFT", 14, 12)
+    btnPrev:SetText(L.GUIDE_PREV or "Previous")
+
+    local btnNext = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    btnNext:SetSize(84, 22)
+    btnNext:SetPoint("LEFT", btnPrev, "RIGHT", 6, 0)
+    btnNext:SetText(L.GUIDE_NEXT or "Next")
+
+    local txtPage = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    txtPage:SetPoint("CENTER", f, "BOTTOM", 32, 23)
+
+    local btnClose = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    btnClose:SetSize(80, 22)
+    btnClose:SetPoint("BOTTOMRIGHT", -14, 12)
+    btnClose:SetText(L.GUIDE_CLOSE or "Close")
+    btnClose:SetScript("OnClick", function() f:Hide() end)
+
+    local function ShowPage(idx)
+        pageNum = math.max(1, math.min(#GUIDE_PAGES, idx))
+        local p = GUIDE_PAGES[pageNum]
+        tex:SetTexture(p.img)
+        pageTitle:SetText(L[p.titleKey] or p.titleFb)
+        pageBody:SetText(L[p.bodyKey] or p.bodyFb)
+        txtPage:SetText(string.format(L.GUIDE_PAGE or "Page %d / %d", pageNum, #GUIDE_PAGES))
+        if btnPrev.SetEnabled then btnPrev:SetEnabled(pageNum > 1) end
+        if btnNext.SetEnabled then btnNext:SetEnabled(pageNum < #GUIDE_PAGES) end
+    end
+
+    btnPrev:SetScript("OnClick", function() ShowPage(pageNum - 1) end)
+    btnNext:SetScript("OnClick", function() ShowPage(pageNum + 1) end)
+    f.ShowPage = function(_, idx) ShowPage(idx) end
+    ShowPage(1)
+
+    guideFrame = f
+    return f
+end
+
 ---------------------------------------------------------------------------
 -- Tab Creation (Supports Retail/Forever AuctionHouseFrame & LibAHTab)
 ---------------------------------------------------------------------------
@@ -1662,6 +1928,11 @@ local function AttachToAuctionHouse()
     mainFrame:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPLEFT", 15, -70)
     mainFrame:SetPoint("BOTTOMRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", -15, 35)
     mainFrame:SetFrameLevel(AuctionHouseFrame:GetFrameLevel() + 10)
+    mainFrame:SetScript("OnHide", function()
+        ToggleExpandHeight(true)
+        if guideFrame then guideFrame:Hide() end
+        if autoCompleteFrame then autoCompleteFrame:Hide() end
+    end)
     mainFrame:Hide()
 
     local LibAHTab = LibStub and LibStub("LibAHTab-1-0", true)
@@ -1734,7 +2005,7 @@ function UI:Initialize()
 
     local lpScroll = CreateFrame("ScrollFrame", "FGS_LeftScroll", leftPanel, "UIPanelScrollFrameTemplate")
     lpScroll:SetPoint("TOPLEFT", 5, -5)
-    lpScroll:SetPoint("BOTTOMRIGHT", -25, 68)
+    lpScroll:SetPoint("BOTTOMRIGHT", -25, 42)
     StripScrollbar(lpScroll)
 
     lpScrollChild = CreateFrame("Frame", nil, lpScroll)
@@ -1750,17 +2021,58 @@ function UI:Initialize()
     LayoutFilterPanel()
     SyncCascadeControls()
 
-    btnFullScan = CreateFrame("Button", "FGS_BtnFullScan", leftPanel, "UIPanelButtonTemplate")
-    btnFullScan:SetSize(256, 22)
-    btnFullScan:SetPoint("BOTTOMLEFT", 10, 39)
-    btnFullScan:SetText(L.BTN_FULL_SCAN or "Full Gear Scan")
+    btnGuide = CreateFrame("Button", "FGS_BtnGuide", mainFrame, "UIPanelButtonTemplate")
+    btnGuide:SetSize(22, 22)
+    btnGuide:SetPoint("BOTTOMRIGHT", mainFrame, "TOPRIGHT", -4, 4)
+    btnGuide:SetText("?")
+    btnGuide:SetScript("OnClick", function()
+        local gf = CreateGuideFrame()
+        if gf:IsShown() then
+            gf:Hide()
+        else
+            gf:ShowPage(1)
+            gf:Show()
+        end
+    end)
+    btnGuide:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+        GameTooltip:SetText(L.TT_GUIDE or "Open quick guide", 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    btnGuide:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    btnExpand = CreateFrame("Button", "FGS_BtnExpand", mainFrame, "UIPanelButtonTemplate")
+    btnExpand:SetSize(22, 22)
+    btnExpand:SetPoint("RIGHT", btnGuide, "LEFT", -4, 0)
+    btnExpand.icon = btnExpand:CreateTexture(nil, "ARTWORK")
+    btnExpand.icon:SetSize(14, 14)
+    btnExpand.icon:SetPoint("CENTER", 0, 0)
+    btnExpand.icon:SetTexture(EXPAND_ICON)
+    btnExpand:SetScript("OnClick", function() ToggleExpandHeight() end)
+    btnExpand:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+        GameTooltip:SetText(isExpanded and (L.TT_COLLAPSE or "Restore default window height") or (L.TT_EXPAND or "Expand list to bottom of screen"), 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    btnExpand:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    btnFullScan = CreateFrame("Button", "FGS_BtnFullScan", mainFrame, "UIPanelButtonTemplate")
+    btnFullScan:SetSize(112, 22)
+    btnFullScan:SetPoint("RIGHT", btnExpand, "LEFT", -6, 0)
+    btnFullScan.progressFill = btnFullScan:CreateTexture(nil, "ARTWORK")
+    btnFullScan.progressFill:SetPoint("TOPLEFT", 2, -2)
+    btnFullScan.progressFill:SetPoint("BOTTOMLEFT", 2, 2)
+    btnFullScan.progressFill:SetWidth(2)
+    btnFullScan.progressFill:SetColorTexture(0.18, 0.56, 0.88, 0.45)
+    btnFullScan.progressFill:Hide()
+    btnFullScan:SetText(L.BTN_FULL_SCAN or "Full AH Scan")
     btnFullScan:SetScript("OnClick", function()
         if AGS.StartFullScan then AGS:StartFullScan() end
     end)
     btnFullScan:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(L.TT_FULL_SCAN_TITLE or "Full Equipment Scan", 1, 0.82, 0)
-        GameTooltip:AddLine(L.TT_FULL_SCAN_BODY or "Scans all AH equipment once so random-enchant stats match instantly on Search AH. Also captures Auctionator Full Scans automatically.", 1, 1, 1, true)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+        GameTooltip:SetText(L.TT_FULL_SCAN_TITLE or "Full AH Scan", 1, 0.82, 0)
+        GameTooltip:AddLine(L.TT_FULL_SCAN_BODY or "Scans the whole Auction House once so gear with random stats matches your Search filters right away.", 1, 1, 1, true)
         if AGS.GetSnapshotInfo then
             local count, scanTime = AGS:GetSnapshotInfo()
             if count > 0 then
@@ -1784,8 +2096,9 @@ function UI:Initialize()
     btnSearch = CreateFrame("Button", nil, leftPanel, "UIPanelButtonTemplate")
     btnSearch:SetSize(124, 25)
     btnSearch:SetPoint("BOTTOMLEFT", 10, 10)
-    btnSearch:SetText(L.BTN_SEARCH or "Search AH")
+    btnSearch:SetText(L.BTN_SEARCH or "Search")
     btnSearch:SetScript("OnClick", function()
+        if autoCompleteFrame then autoCompleteFrame:Hide() end
         hasSearched = true
         SyncFiltersFromUI()
         if AGS.StartSearch then AGS:StartSearch() end
@@ -1798,22 +2111,28 @@ function UI:Initialize()
     btnClear:SetScript("OnClick", ClearFilters)
 
     txtStatus = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    txtStatus:SetPoint("BOTTOMLEFT", mainFrame, "TOPLEFT", 5, 5)
+    txtStatus:SetPoint("BOTTOMLEFT", mainFrame, "TOPLEFT", 5, 7)
+    txtStatus:SetPoint("RIGHT", btnFullScan, "LEFT", -8, 0)
+    txtStatus:SetJustifyH("LEFT")
+    if txtStatus.SetWordWrap then txtStatus:SetWordWrap(false) end
     txtStatus:SetText(L.STATUS_READY or "Ready.")
 
     CreateSortBar(rightPanel)
 
     resultScrollChild = CreateFrame("Frame", nil, rightPanel)
-    resultScrollChild:SetPoint("TOPLEFT", 5, -31)
+    resultScrollChild:SetPoint("TOPLEFT", 5, -(sortBarHeight + 7))
     resultScrollChild:SetPoint("BOTTOMRIGHT", -25, 5)
     if resultScrollChild.SetClipsChildren then
         resultScrollChild:SetClipsChildren(true)
     end
-    rightPanel:SetScript("OnSizeChanged", RefreshVisibleCards)
+    rightPanel:SetScript("OnSizeChanged", function()
+        if UpdateSortBar then UpdateSortBar() end
+        RefreshVisibleCards()
+    end)
 
     emptyText = rightPanel:CreateFontString(nil, "OVERLAY", "GameFontDisable")
     emptyText:SetPoint("CENTER", resultScrollChild, "CENTER", 0, 0)
-    emptyText:SetText(L.EMPTY_INITIAL or "Select filters on the left and click Search AH.")
+    emptyText:SetText(L.EMPTY_INITIAL or "Select filters on the left and click Search.")
 
     resultScrollFrame = CreateFrame("ScrollFrame", "FGS_ResultScroll", resultScrollChild, "FauxScrollFrameTemplate")
     resultScrollFrame:SetPoint("TOPLEFT", 0, 0)
