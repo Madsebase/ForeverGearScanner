@@ -1795,8 +1795,11 @@ local function BuildClassFilters()
             inventoryType = invEnum,
         })
     elseif invEnum then
-        -- Head/Shoulder/Waist/Legs/Feet/Wrist/Hands slots belong exclusively to Armor
-        table.insert(filters, { classID = Enum.ItemClass.Armor, subClassID = fl.subClassID, inventoryType = invEnum })
+        local isWeaponSlot = (Enum.InventoryType.Index2HweaponType and invEnum == Enum.InventoryType.Index2HweaponType)
+            or (Enum.InventoryType.IndexThrownType and invEnum == Enum.InventoryType.IndexThrownType)
+        local itemClass = isWeaponSlot and Enum.ItemClass.Weapon or Enum.ItemClass.Armor
+        -- Two-Hand and Thrown belong to Weapon; Head/Shoulder/Waist/Legs/Feet/Wrist/Hands belong to Armor
+        table.insert(filters, { classID = itemClass, subClassID = fl.subClassID, inventoryType = invEnum })
     else
         -- Default: Both Weapons and Armor
         table.insert(filters, { classID = Enum.ItemClass.Weapon, inventoryType = invEnum })
