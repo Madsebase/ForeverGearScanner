@@ -50,6 +50,7 @@ f:RegisterEvent("AUCTION_HOUSE_BROWSE_FAILURE")
 f:RegisterEvent("AUCTION_HOUSE_PURCHASE_COMPLETED")
 f:RegisterEvent("AUCTION_HOUSE_SHOW_ERROR")
 f:RegisterEvent("UI_ERROR_MESSAGE")
+f:RegisterEvent("PLAYER_REGEN_ENABLED")
 
 local SCAN_STATE_IDLE              = 0
 local SCAN_STATE_BROWSING          = 1
@@ -265,7 +266,6 @@ local function CanonicalizeStatName(rawName)
     end
     return lower
 end
-AGS.CanonicalizeStatName = CanonicalizeStatName
 
 -- Ordered most-specific first so combined lines aren't swallowed by generic rules
 local EQUIP_STAT_RULES = {
@@ -520,6 +520,24 @@ local function RebuildLocaleRules()
         if pBlock then table.insert(lr.blockPatterns, 1, pBlock) end
         local pDmg = AGS.TemplateToPattern(_G["DAMAGE_TEMPLATE"], false)
         if pDmg then table.insert(lr.dmgPatterns, pDmg) end
+        local dmgSchoolTmpl = _G["DAMAGE_TEMPLATE_WITH_SCHOOL"]
+        if type(dmgSchoolTmpl) == "string" and dmgSchoolTmpl ~= "" then
+            local s = CleanString(dmgSchoolTmpl)
+            if string.find(s, "%%3%$s") then
+                s = string.gsub(s, "%%3%$s", "__SCH__")
+                s = string.gsub(s, "%%%d+%$s", "__NUM__")
+            else
+                local n = 0
+                s = string.gsub(s, "%%s", function()
+                    n = n + 1
+                    return (n <= 2) and "__NUM__" or "__SCH__"
+                end)
+            end
+            s = EscapeLuaPattern(s)
+            s = string.gsub(s, "__NUM__", function() return "([%d%., ]+)" end)
+            s = string.gsub(s, "__SCH__", ".-")
+            table.insert(lr.dmgPatterns, "^" .. s .. "$")
+        end
         local pDps = AGS.TemplateToPattern(_G["DPS_TEMPLATE"], true)
         if pDps then table.insert(lr.dpsPatterns, 1, string.sub(pDps, 2, -2)) end
     end
@@ -1047,11 +1065,11 @@ local function PassesBaseFilter(item, ignoreUpgradesOnly)
 
     -- Tooltip-based non-stat filters
     local p = item.parsed
-    if fl.minArmor > 0 and p.armor < fl.minArmor then return false end
-    if fl.maxArmor > 0 and p.armor > fl.maxArmor then return false end
+    if fl.minArmor > 0 and (p.armor or 0) < fl.minArmor then return false end
+    if fl.maxArmor > 0 and ((p.armor or 0) <= 0 or p.armor > fl.maxArmor) then return false end
 
-    if fl.minDPS > 0 and p.dps < fl.minDPS then return false end
-    if fl.maxDPS > 0 and p.dps > fl.maxDPS then return false end
+    if fl.minDPS > 0 and (p.dps or 0) < fl.minDPS then return false end
+    if fl.maxDPS > 0 and ((p.dps or 0) <= 0 or p.dps > fl.maxDPS) then return false end
 
     if fl.minSpeed > 0 and (p.speed or 0) < fl.minSpeed then return false end
     if fl.maxSpeed > 0 and ((p.speed or 0) <= 0 or p.speed > fl.maxSpeed) then return false end
@@ -1060,32 +1078,32 @@ local function PassesBaseFilter(item, ignoreUpgradesOnly)
         local wMin = p.dmgMin or 0
         local wMax = p.dmgMax or 0
         if fl.minDamage > 0 and wMax < fl.minDamage then return false end
-        if fl.maxDamage > 0 and wMin > fl.maxDamage then return false end
+        if fl.maxDamage > 0 and (wMax <= 0 or wMin > fl.maxDamage) then return false end
     end
 
     return true
+end
+
+local function MatchesSingleStatFilter(p, statF)
+    local val = ResolveStatValue(p, statF.name)
+    if val then
+        return (statF.min == 0 or val >= statF.min) and (statF.max == 0 or val <= statF.max)
+    elseif statF.min == 0 and statF.max == 0 then
+        local needle = string.lower(statF.name)
+        for _, line in ipairs(p.allLines) do
+            if string.find(string.lower(line), needle, 1, true) then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function PassesStatFilters(item)
     local p = item.parsed
     -- Stat filters (canonical + aliases + raw text fallback)
     for _, statF in ipairs(AGS.Filters.stats) do
-        local val = ResolveStatValue(p, statF.name)
-        local passedStat = false
-        if val then
-            if (statF.min == 0 or val >= statF.min) and (statF.max == 0 or val <= statF.max) then
-                passedStat = true
-            end
-        elseif statF.min == 0 and statF.max == 0 then
-            local needle = string.lower(statF.name)
-            for _, line in ipairs(p.allLines) do
-                if string.find(string.lower(line), needle, 1, true) then
-                    passedStat = true
-                    break
-                end
-            end
-        end
-        if not passedStat then return false end
+        if not MatchesSingleStatFilter(p, statF) then return false end
     end
 
     return true
@@ -1543,17 +1561,18 @@ local function ResolveTrueItemLevel(itemLink, fallbackIlvl)
     return 0
 end
 
-local function RecordCachedLink(itemID, itemLink, ilvl, price, nameHint, quality, canUse, reqLevel, scanId)
+local function RecordCachedLink(itemID, itemLink, ilvl, price, nameHint, quality, canUse, reqLevel, scanId, targetItems)
     if not itemID or not itemLink or itemLink == "" or not string.find(itemLink, "|H", 1, true) then
         return false
     end
     if not IsEquipmentItem(itemID) then return false end
 
     local rc = memoryRealmCache or GetRealmCache()
-    local bucket = rc.items[itemID]
+    local itemsMap = targetItems or rc.items
+    local bucket = itemsMap[itemID]
     if not bucket then
         bucket = {}
-        rc.items[itemID] = bucket
+        itemsMap[itemID] = bucket
     end
 
     local isNew = (bucket[itemLink] == nil)
@@ -1585,7 +1604,7 @@ local function RecordCachedLink(itemID, itemLink, ilvl, price, nameHint, quality
         scanId = resolvedScanId,
         updatedAt = GetNowEpoch(),
     }
-    if isNew then
+    if not targetItems and isNew then
         rc.variantCount = (rc.variantCount or 0) + 1
         if not AGS.IsFullScanning and not scanState.auctionatorIngestQueue and rc.variantCount > CACHE_MAX_ITEMS + 500 then
             PruneLinkCache()
@@ -1767,7 +1786,14 @@ local function BuildSuffixLookupTable()
     return populated
 end
 
-local function SuffixMightMatchStats(itemName, statFilters)
+local WEAPON_BASE_STATS = {
+    ["dps"] = true,
+    ["speed"] = true,
+    ["min damage"] = true,
+    ["max damage"] = true,
+}
+
+local function SuffixMightMatchStats(itemName, statFilters, baseParsed)
     if not itemName or itemName == "" or not statFilters or #statFilters == 0 then
         return true
     end
@@ -1792,8 +1818,18 @@ local function SuffixMightMatchStats(itemName, statFilters)
 
     for _, sf in ipairs(statFilters) do
         local canon = CanonicalizeStatName(sf.name)
-        if not matchedPool[canon] then
-            return false
+        local isRawText = (sf.min == 0 and sf.max == 0)
+        if not WEAPON_BASE_STATS[canon] and not isRawText and not (baseParsed and MatchesSingleStatFilter(baseParsed, sf)) then
+            if not matchedPool[canon] then
+                return false
+            end
+        elseif isRawText and not matchedPool[canon] and not (baseParsed and MatchesSingleStatFilter(baseParsed, sf)) then
+            -- Known canonical stat in raw-text mode (min=0, max=0) still gets suffix pre-filtered
+            if STAT_CANONICAL_NAMES[string.lower(CleanString(sf.name or ""))] or (AGS.LocalizedStatAliases and AGS.LocalizedStatAliases[string.lower(CleanString(sf.name or ""))]) then
+                if not WEAPON_BASE_STATS[canon] then
+                    return false
+                end
+            end
         end
     end
     return true
@@ -2203,10 +2239,10 @@ local function BuildClassFilters()
             or invEnum == Enum.InventoryType.IndexHoldableType
             or invEnum == Enum.InventoryType.IndexBodyType
             or (Enum.InventoryType.IndexTabardType and invEnum == Enum.InventoryType.IndexTabardType) then
-            table.insert(filters, { classID = Enum.ItemClass.Armor, subClassID = Enum.ItemArmorSubclass.Generic, inventoryType = invEnum })
+            table.insert(filters, { classID = Enum.ItemClass.Armor, subClassID = fl.subClassID or Enum.ItemArmorSubclass.Generic, inventoryType = invEnum })
             return filters
         elseif invEnum == Enum.InventoryType.IndexCloakType then
-            table.insert(filters, { classID = Enum.ItemClass.Armor, subClassID = Enum.ItemArmorSubclass.Cloth, inventoryType = invEnum })
+            table.insert(filters, { classID = Enum.ItemClass.Armor, subClassID = fl.subClassID or Enum.ItemArmorSubclass.Cloth, inventoryType = invEnum })
             return filters
         elseif Enum.InventoryType.IndexShieldType and invEnum == Enum.InventoryType.IndexShieldType then
             local shieldSub = (Enum.ItemArmorSubclass and Enum.ItemArmorSubclass.Shield) or fl.subClassID
@@ -2350,6 +2386,7 @@ local function ResetScanState()
     scanState.replicateRetryInitial = 0
     scanState.replicateRetryResolved = 0
     scanState.replicateGearCount = 0
+    scanState.replicateStageItems = nil
     scanState.fullScanMaxPct = 0
     scanState.localQueue = {}
     scanState.localIndex = 0
@@ -2757,7 +2794,7 @@ local function EnqueueResolvedOrInspectable(item)
                 QueueResolveCandidate(item, 1)
             end
         elseif NeedsStatsInspect(item) and #AGS.Filters.stats > 0
-            and SuffixMightMatchStats(item.name, AGS.Filters.stats) then
+            and SuffixMightMatchStats(item.name, AGS.Filters.stats, item.parsed) then
             item._deferredCandidate = true
             QueueResolveCandidate(item, 2)
         end
@@ -2772,7 +2809,7 @@ local function ProcessBrowseItemWithCache(item)
         if item.sampleLink and item.sampleLink ~= "" and not item.resolvedItemLink then
             if pawnFast then
                 ApplyPawnUpgrade(item, item.sampleLink)
-                if (item.pawnUpgrade or 0) <= 0 then return end
+                if not item.pawnUpgrades then return end
             end
             ApplyResolvedItemLink(item, item.sampleLink, false, true)
         elseif item.resolvedItemLink and item.sampleLink then
@@ -2787,13 +2824,13 @@ local function ProcessBrowseItemWithCache(item)
     for _, v in ipairs(variants) do
         local vPrice = (not isSingle and v.price and v.price > (item.buyoutPrice or 0)) and v.price or (item.buyoutPrice or 0)
         local priceOK = (not fl.maxBuyout or fl.maxBuyout <= 0 or vPrice <= fl.maxBuyout)
-        local statOK = (#fl.stats == 0 or not v.name or v.name == "" or SuffixMightMatchStats(v.name, fl.stats))
+        local statOK = (#fl.stats == 0 or not v.name or v.name == "" or SuffixMightMatchStats(v.name, fl.stats, item.parsed))
         if priceOK and statOK then
             local pPct, pScale, pExisting, pUpgrades
             if pawnFast then
                 pPct, pScale, pExisting, pUpgrades = EvaluatePawnUpgrade(v.link, item.itemID)
             end
-            if not pawnFast or (pUpgrades and (pPct or 0) > 0) then
+            if not pawnFast or pUpgrades then
                 local target = isSingle and item or CloneItemForVariant(item, v)
                 if pUpgrades then
                     target.pawnUpgrade = pPct
@@ -3012,10 +3049,21 @@ local function ProcessLocalSearchSlice()
 end
 
 local function FinishFullReplicateScan()
-    if memoryRealmCache and (memoryRealmCache.variantCount or 0) > CACHE_MAX_ITEMS then
+    local rc = memoryRealmCache or GetRealmCache()
+    if scanState.replicateStageItems and (scanState.replicateTotal or 0) > 0 then
+        rc.items = scanState.replicateStageItems
+        local stagedTotal = 0
+        for _, bucket in pairs(rc.items) do
+            for _ in pairs(bucket) do
+                stagedTotal = stagedTotal + 1
+            end
+        end
+        rc.variantCount = stagedTotal
+    end
+    scanState.replicateStageItems = nil
+    if (rc.variantCount or 0) > CACHE_MAX_ITEMS then
         PruneLinkCache()
     end
-    local rc = memoryRealmCache or GetRealmCache()
     rc.scanTime = GetNowEpoch()
     rc.hasFullScanSnapshot = true
     rc.fullScanId = scanState.activeScanId or rc.scanTime
@@ -3065,7 +3113,7 @@ local function ProcessReplicateIndices(now)
                 local canUse = info[5]
                 local reqLvl = info[6] or 0
                 if link and link ~= "" and hasAll ~= false then
-                    if RecordCachedLink(itemID, link, 0, buyout, info[1], quality, canUse, reqLvl, scanState.activeScanId) then
+                    if RecordCachedLink(itemID, link, 0, buyout, info[1], quality, canUse, reqLvl, scanState.activeScanId, scanState.replicateStageItems) then
                         scanState.replicateGearCount = scanState.replicateGearCount + 1
                     end
                 else
@@ -3081,10 +3129,8 @@ local function ProcessReplicateIndices(now)
         local pct = 5 + math.floor((scanState.replicateIndex / denom) * 55)
         ReportFullScanProgress(pct, string.format("%d%% – " .. (L.STATUS_FULL_SCAN_PROCESS or "Caching equipment... (%d / %d, %d gear)"), pct, scanState.replicateIndex, denom, scanState.replicateGearCount))
         if scanState.replicateIndex >= scanState.replicateTotal and #scanState.replicateRetryQueue > 0 then
-            if (scanState.replicateRetryInitial or 0) == 0 then
-                scanState.replicateRetryInitial = #scanState.replicateRetryQueue
-                scanState.replicateRetryResolved = 0
-            end
+            scanState.replicateRetryResolved = scanState.replicateRetryResolved or 0
+            scanState.replicateRetryInitial = math.max(scanState.replicateRetryInitial or 0, scanState.replicateRetryResolved + #scanState.replicateRetryQueue)
             scanState.replicateRetryWaitUntil = now + 0.25
             ReportFullScanProgress(60, string.format("60%% – " .. (L.STATUS_FULL_SCAN_RESOLVE or "Loading item details... (%d / %d, %d gear)"), 0, scanState.replicateRetryInitial, scanState.replicateGearCount))
         elseif scanState.replicateIndex >= scanState.replicateTotal then
@@ -3114,7 +3160,7 @@ local function ProcessReplicateIndices(now)
                 local retryCanUse = info[5]
                 if retryCanUse == nil then retryCanUse = entry.canUse end
                 local retryReqLvl = (info[6] and info[6] > 0) and info[6] or entry.reqLvl
-                if RecordCachedLink(entry.itemID, link, entry.ilvl, entry.buyout, entry.name, retryQuality, retryCanUse, retryReqLvl, scanState.activeScanId) then
+                if RecordCachedLink(entry.itemID, link, entry.ilvl, entry.buyout, entry.name, retryQuality, retryCanUse, retryReqLvl, scanState.activeScanId, scanState.replicateStageItems) then
                     scanState.replicateGearCount = scanState.replicateGearCount + 1
                 end
             elseif not (C_Item and C_Item.DoesItemExistByID and not C_Item.DoesItemExistByID(entry.itemID)) then
@@ -3217,6 +3263,7 @@ local function BeginReplicateProcess(total)
     scanState.replicateRetryWaitUntil = 0
     scanState.replicateRetryInitial = 0
     scanState.replicateRetryResolved = 0
+    scanState.replicateStageItems = {}
     scanState.phase = SCAN_STATE_REPLICATE_PROCESS
 end
 
@@ -3367,7 +3414,7 @@ local function ItemLinksMatch(a, b)
     return payA ~= nil and payA == payB
 end
 
-local function FindMatchingSearchResult(itemKey, targetLink, requireBuyout)
+local function FindMatchingSearchResult(itemKey, targetLink, requireBuyout, requireExactLink)
     local numResults = C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
     if numResults == 0 then return nil, 0 end
 
@@ -3391,6 +3438,7 @@ local function FindMatchingSearchResult(itemKey, targetLink, requireBuyout)
             end
         end
     end
+    if requireExactLink then return exactMatch, numResults end
     return exactMatch or firstValid or (not requireBuyout and C_AuctionHouse.GetItemSearchResultInfo(itemKey, 1) or nil), numResults
 end
 
@@ -3564,7 +3612,8 @@ f:SetScript("OnEvent", function(self, event, ...)
         local targetForMatch = (buyMatches and (pendingBuy.resolvedItemLink or pendingBuy.link))
             or (inspectMatches and pendingInspect.link)
             or (resolveMatches and pendingResolve.link)
-        local firstInfo = FindMatchingSearchResult(itemKey, targetForMatch, buyMatches)
+        local requireExactBuy = (buyMatches and pendingBuy.resolvedItemLink ~= nil) and true or false
+        local firstInfo = FindMatchingSearchResult(itemKey, targetForMatch, buyMatches, requireExactBuy)
 
         if resolveMatches then
             scanState.pendingResolveItem = nil
@@ -3613,6 +3662,10 @@ f:SetScript("OnEvent", function(self, event, ...)
             if AGS.UI then
                 AGS.UI:SetStatus(string.format(L.STATUS_NO_BUYOUT or "No active buyout listing found for %s.", pendingBuy.link or pendingBuy.name))
             end
+        end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if AGS.UI and AGS.UI.OnCombatEnded then
+            AGS.UI:OnCombatEnded()
         end
     end
 end)
