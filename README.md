@@ -51,7 +51,7 @@ Full credit to **Vger** for Pawn. Forever Gear Scanner reads your Pawn scales di
 1. Open any Auction House and click the **Gear Scanner** tab.
 2. Set **Rarity**, **Cat** (`Weapon` or `Armor`), **Sub**, and **Slot**, plus optional **Req Level**, **Max price**, **Usable Only**, or **Pawn Upgrades Only**.
 3. Click **+ Add Stat Filter** to pick stats and optional Min/Max thresholds.
-4. Click **Search AH**.
+4. Click **Search**.
 5. Click **Buyout** on a card to check the live listing, then click **Confirm Buy** to purchase.
 
 ## Technical Notes

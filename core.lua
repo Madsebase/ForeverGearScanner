@@ -52,6 +52,8 @@ f:RegisterEvent("AUCTION_HOUSE_SHOW_ERROR")
 f:RegisterEvent("UI_ERROR_MESSAGE")
 f:RegisterEvent("PLAYER_REGEN_ENABLED")
 f:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+f:RegisterEvent("PLAYER_LEVEL_UP")
+f:RegisterEvent("SKILL_LINES_CHANGED")
 
 local SCAN_STATE_IDLE              = 0
 local SCAN_STATE_BROWSING          = 1
@@ -966,29 +968,6 @@ local function TryHookPawn()
     end
 end
 
-function AGS:SetPawnEnabled(enabled)
-    local s = GetSettings()
-    s.enablePawn = enabled and true or false
-    if not s.enablePawn then
-        self.Filters.upgradesOnly = false
-        self.Filters.pawnScale = nil
-        if self.SortKey == "pawn" then
-            self.SortKey = "buyout"
-            self.SortDescending = false
-        end
-        for _, item in ipairs(self.RawResults) do
-            item.pawnUpgrade = 0
-            item.pawnScale = nil
-            item.pawnExisting = nil
-            item.pawnUpgrades = nil
-        end
-    end
-    if self.UI and self.UI.RefreshPawnControls then
-        self.UI:RefreshPawnControls()
-    end
-    self:RebuildResults()
-end
-
 function AGS:GetVisiblePawnScales()
     local scales = {}
     if not self:HasPawn() or not PawnGetAllScalesEx then return scales end
@@ -1094,6 +1073,38 @@ local function EvaluatePawnUpgrade(itemLink, itemID)
     pawnUpgradeCache[vkey] = byScale
     local pct, scale, existing = PickPawnUpgrade(byScale, AGS.Filters.pawnScale)
     return pct, scale, existing, byScale
+end
+
+function AGS:SetPawnEnabled(enabled)
+    local s = GetSettings()
+    s.enablePawn = enabled and true or false
+    if not s.enablePawn then
+        self.Filters.upgradesOnly = false
+        self.Filters.pawnScale = nil
+        if self.SortKey == "pawn" then
+            self.SortKey = "buyout"
+            self.SortDescending = false
+        end
+        for _, item in ipairs(self.RawResults) do
+            item.pawnUpgrade = 0
+            item.pawnScale = nil
+            item.pawnExisting = nil
+            item.pawnUpgrades = nil
+        end
+    elseif self:HasPawn() then
+        ClearPawnUpgradeCache()
+        for _, item in ipairs(self.RawResults) do
+            local pct, scale, existing, byScale = EvaluatePawnUpgrade(item.resolvedItemLink or item.sampleLink or item.link, item.itemID)
+            item.pawnUpgrade = pct
+            item.pawnScale = scale
+            item.pawnExisting = existing
+            item.pawnUpgrades = byScale
+        end
+    end
+    if self.UI and self.UI.RefreshPawnControls then
+        self.UI:RefreshPawnControls()
+    end
+    self:RebuildResults()
 end
 
 function AGS:RebuildResults()
@@ -1420,12 +1431,19 @@ local function HasStaticCharacterRestriction(parsed)
     local classPrefix = _G["ITEM_CLASSES_ALLOWED"]
     local classNeedle = type(classPrefix) == "string" and string.match(classPrefix, "^([^%%]+)") or "Classes:"
     local classNeedleLower = string.lower(CleanString(classNeedle))
+    local skillPrefix = _G["ITEM_REQ_SKILL"]
+    local skillNeedle = type(skillPrefix) == "string" and string.match(skillPrefix, "^([^%%]+)") or "Requires "
+    local skillNeedleLower = string.lower(CleanString(skillNeedle))
+    local minLvlPrefix = _G["ITEM_MIN_LEVEL"]
+    local minLvlNeedle = type(minLvlPrefix) == "string" and string.match(minLvlPrefix, "^([^%%]+)") or "Requires Level"
+    local minLvlNeedleLower = string.lower(CleanString(minLvlNeedle))
     for _, ln in ipairs(parsed.allLines or {}) do
         local low = string.lower(CleanString(ln))
         if classNeedleLower ~= "" and string.sub(low, 1, string.len(classNeedleLower)) == classNeedleLower then
             return true
         end
-        if string.find(low, "requires ", 1, true) and not string.find(low, "requires level", 1, true) then
+        if skillNeedleLower ~= "" and string.find(low, skillNeedleLower, 1, true)
+            and (minLvlNeedleLower == "" or not string.find(low, minLvlNeedleLower, 1, true)) then
             return true
         end
     end
@@ -3588,6 +3606,10 @@ f:SetScript("OnEvent", function(self, event, ...)
             end
         end
     elseif event == "PLAYER_EQUIPMENT_CHANGED" then
+        ClearPawnUpgradeCache()
+    elseif event == "PLAYER_LEVEL_UP" or event == "SKILL_LINES_CHANGED" then
+        sessionUnusableCache = {}
+        sessionSubTypeUnusable = {}
         ClearPawnUpgradeCache()
     elseif event == "PLAYER_REGEN_ENABLED" then
         if AGS.UI and AGS.UI.OnCombatEnded then

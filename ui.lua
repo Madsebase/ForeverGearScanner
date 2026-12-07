@@ -1850,8 +1850,10 @@ function UI:RegisterSettings()
             true
         )
         if setting and setting.SetValueChangedCallback then
-            setting:SetValueChangedCallback(function(_, value)
-                if AGS.SetPawnEnabled then AGS:SetPawnEnabled(value) end
+            setting:SetValueChangedCallback(function()
+                local val = (setting.GetValue and setting:GetValue())
+                if val == nil then val = db.enablePawn end
+                if AGS.SetPawnEnabled then AGS:SetPawnEnabled(val) end
             end)
         end
         Settings.CreateCheckbox(
