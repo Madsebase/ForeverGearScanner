@@ -253,7 +253,7 @@ local editWeaponMin, editWeaponMax, editDpsMin, editDpsMax, editSpeedMin, editSp
 local editArmorMin, editArmorMax
 local editReqLevelMin, editReqLevelMax
 local checkUsableOnly, checkPawnUpgrades, editBuyoutGold, editBuyoutSilver, editBuyoutCopper
-local btnFullScan, btnSearch, btnClear, txtStatus, btnExpand, btnGuide, guideFrame
+local btnLiveSearch, btnFullScan, btnSearch, btnClear, txtStatus, btnExpand, btnGuide, guideFrame
 local statContainer
 local sortBar, sortActiveText, emptyText
 local sortButtons = {}
@@ -2089,9 +2089,33 @@ function UI:Initialize()
                 GameTooltip:AddLine(L.TT_FULL_SCAN_EMPTY or "Cached snapshot: None yet", 0.7, 0.7, 0.7)
             end
         end
+        if AGS.GetItemDBInfo then
+            local dbCount = AGS:GetItemDBInfo()
+            if dbCount and dbCount > 0 then
+                GameTooltip:AddLine(string.format(L.TT_FULL_SCAN_DB or "Local Item DB: %d learned gear variants", dbCount), 0.55, 0.85, 1.0)
+            end
+        end
         GameTooltip:Show()
     end)
     btnFullScan:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    btnLiveSearch = CreateFrame("Button", "FGS_BtnLiveSearch", mainFrame, "UIPanelButtonTemplate")
+    btnLiveSearch:SetSize(64, 22)
+    btnLiveSearch:SetPoint("RIGHT", btnFullScan, "LEFT", -4, 0)
+    btnLiveSearch:SetText(L.BTN_LIVE_SEARCH or "Live AH")
+    btnLiveSearch:SetScript("OnClick", function()
+        if autoCompleteFrame then autoCompleteFrame:Hide() end
+        hasSearched = true
+        SyncFiltersFromUI()
+        if AGS.StartSearch then AGS:StartSearch(true) end
+    end)
+    btnLiveSearch:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+        GameTooltip:SetText(L.TT_LIVE_SEARCH_TITLE or "Live AH Search", 1, 0.82, 0)
+        GameTooltip:AddLine(L.TT_LIVE_SEARCH_BODY or "Query the live Auction House directly instead of using your cached Full AH Scan snapshot.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    btnLiveSearch:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     btnSearch = CreateFrame("Button", nil, leftPanel, "UIPanelButtonTemplate")
     btnSearch:SetSize(124, 25)
@@ -2103,6 +2127,21 @@ function UI:Initialize()
         SyncFiltersFromUI()
         if AGS.StartSearch then AGS:StartSearch() end
     end)
+    btnSearch:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOPLEFT")
+        GameTooltip:SetText(L.BTN_SEARCH or "Search", 1, 0.82, 0)
+        if AGS.HasFreshFullScan then
+            local isFresh, ageSec = AGS:HasFreshFullScan()
+            if isFresh then
+                local ageStr = ageSec < 60 and (ageSec < 10 and "<1m" or (ageSec .. "s")) or (math.floor(ageSec / 60) .. "m")
+                GameTooltip:AddLine(string.format(L.TT_SEARCH_LOCAL or "Instant search using your cached Full AH Scan (%s ago). Use 'Live AH' in the top bar for fresh listings.", ageStr), 0.2, 1, 0.2, true)
+            else
+                GameTooltip:AddLine(L.TT_SEARCH_LIVE or "Searches the live Auction House (using your Local Item DB to skip re-parsing known gear).", 1, 1, 1, true)
+            end
+        end
+        GameTooltip:Show()
+    end)
+    btnSearch:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     btnClear = CreateFrame("Button", nil, leftPanel, "UIPanelButtonTemplate")
     btnClear:SetSize(124, 25)
@@ -2112,7 +2151,7 @@ function UI:Initialize()
 
     txtStatus = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     txtStatus:SetPoint("BOTTOMLEFT", mainFrame, "TOPLEFT", 5, 7)
-    txtStatus:SetPoint("RIGHT", btnFullScan, "LEFT", -8, 0)
+    txtStatus:SetPoint("RIGHT", btnLiveSearch, "LEFT", -8, 0)
     txtStatus:SetJustifyH("LEFT")
     if txtStatus.SetWordWrap then txtStatus:SetWordWrap(false) end
     txtStatus:SetText(L.STATUS_READY or "Ready.")
