@@ -251,6 +251,9 @@ local slotAutoSelected = false
 local currentPawnScale = nil
 
 local ddQuality, ddCategory, ddSubtype, ddSlot, ddPawnSpec
+local reqSection, lblPawnSpec
+local settingsRegistered = false
+local settingsCategoryID = nil
 local editWeaponMin, editWeaponMax, editDpsMin, editDpsMax, editSpeedMin, editSpeedMax
 local editArmorMin, editArmorMax
 local editReqLevelMin, editReqLevelMax
@@ -862,8 +865,10 @@ local function CreateCoinEditBox(parent, x, y, width, maxLetters, atlasName, fal
 end
 
 local function CreateRequirements(parent)
-    local hasPawn = AGS.HasPawn and AGS:HasPawn()
-    local c = CreateCollapsibleSection(parent, L.SEC_REQ or "Level & Price", hasPawn and 118 or 74)
+    local pawnInstalled = AGS.IsPawnInstalled and AGS:IsPawnInstalled() or (AGS.HasPawn and AGS:HasPawn())
+    local showPawn = AGS.HasPawn and AGS:HasPawn()
+    local c, sec = CreateCollapsibleSection(parent, L.SEC_REQ or "Level & Price", showPawn and 118 or 74)
+    reqSection = sec
     CreateLabel(c, L.LBL_REQ_LEVEL or "Req Level:", 5, -4)
     editReqLevelMin = CreateCleanEditBox(c, 40, 20, L.PH_MIN or "Min"); editReqLevelMin:GetParent():SetPoint("TOPLEFT", 76, -1)
     CreateLabel(c, "–", 120, -4)
@@ -884,7 +889,7 @@ local function CreateRequirements(parent)
         usableTxt:SetFontObject("GameFontHighlightSmall")
     end
 
-    if hasPawn then
+    if pawnInstalled then
         checkPawnUpgrades = CreateFrame("CheckButton", "FGS_CheckPawn", c, "UICheckButtonTemplate")
         checkPawnUpgrades:SetPoint("TOPLEFT", 0, -72)
         checkPawnUpgrades:SetSize(24, 24)
@@ -895,7 +900,7 @@ local function CreateRequirements(parent)
             pawnTxt:SetFontObject("GameFontHighlightSmall")
         end
 
-        CreateLabel(c, L.LBL_SPEC or "Spec:", 5, -98)
+        lblPawnSpec = CreateLabel(c, L.LBL_SPEC or "Spec:", 5, -98)
         ddPawnSpec = CreateFrame("Frame", "FGS_DDPawnSpec", c, "UIDropDownMenuTemplate")
         ddPawnSpec:SetPoint("TOPLEFT", 48, -94)
         UIDropDownMenu_SetWidth(ddPawnSpec, 128)
@@ -928,6 +933,11 @@ local function CreateRequirements(parent)
             end
         end)
         UIDropDownMenu_SetText(ddPawnSpec, L.OPT_ANY_BEST or "Any (Best)")
+        if not showPawn then
+            checkPawnUpgrades:Hide()
+            if lblPawnSpec then lblPawnSpec:Hide() end
+            ddPawnSpec:Hide()
+        end
     end
 end
 
@@ -1090,8 +1100,8 @@ SyncFiltersFromUI = function()
     fl.subClassID = currentSubClassID
     fl.invTypeFilter = currentInvTypeFilter
     fl.usableOnly = checkUsableOnly:GetChecked()
-    fl.upgradesOnly = checkPawnUpgrades and checkPawnUpgrades:GetChecked() or false
-    fl.pawnScale = currentPawnScale
+    fl.upgradesOnly = (AGS.HasPawn and AGS:HasPawn() and checkPawnUpgrades and checkPawnUpgrades:GetChecked()) or false
+    fl.pawnScale = (AGS.HasPawn and AGS:HasPawn()) and currentPawnScale or nil
 
     fl.minLevel = getVal(editReqLevelMin, false)
     fl.maxLevel = getVal(editReqLevelMax, false)
@@ -1789,6 +1799,84 @@ function UI:OnCombatEnded()
     if pendingRestoreHeight and AuctionHouseFrame and not (InCombatLockdown and InCombatLockdown()) and not isExpanded then
         AuctionHouseFrame:SetHeight(pendingRestoreHeight)
         pendingRestoreHeight = nil
+    end
+end
+
+function UI:RefreshPawnControls()
+    local showPawn = AGS.HasPawn and AGS:HasPawn()
+    if checkPawnUpgrades then
+        if showPawn then
+            checkPawnUpgrades:Show()
+        else
+            checkPawnUpgrades:SetChecked(false)
+            checkPawnUpgrades:Hide()
+        end
+    end
+    if lblPawnSpec then
+        if showPawn then lblPawnSpec:Show() else lblPawnSpec:Hide() end
+    end
+    if ddPawnSpec then
+        if showPawn then
+            ddPawnSpec:Show()
+        else
+            currentPawnScale = nil
+            UIDropDownMenu_SetText(ddPawnSpec, L.OPT_ANY_BEST or "Any (Best)")
+            ddPawnSpec:Hide()
+        end
+    end
+    if reqSection then
+        reqSection.contentHeight = showPawn and 118 or 74
+        LayoutFilterPanel()
+    end
+    if UpdateSortBar then UpdateSortBar() end
+    if self.UpdateResults then self:UpdateResults() end
+end
+
+function UI:RegisterSettings()
+    if settingsRegistered then return end
+    settingsRegistered = true
+
+    if Settings and Settings.RegisterVerticalLayoutCategory and Settings.RegisterAddOnSetting
+        and Settings.CreateCheckbox and Settings.RegisterAddOnCategory and AGS.GetSettings then
+        local db = AGS.GetSettings()
+        local category = Settings.RegisterVerticalLayoutCategory(L.TAB_HEADER or "Forever Gear Scanner")
+        local setting = Settings.RegisterAddOnSetting(
+            category,
+            "ForeverGearScanner_enablePawn",
+            "enablePawn",
+            db,
+            "boolean",
+            L.OPT_SETTINGS_PAWN or "Enable Pawn integration",
+            true
+        )
+        if setting and setting.SetValueChangedCallback then
+            setting:SetValueChangedCallback(function(_, value)
+                if AGS.SetPawnEnabled then AGS:SetPawnEnabled(value) end
+            end)
+        end
+        Settings.CreateCheckbox(
+            category,
+            setting,
+            L.OPT_SETTINGS_PAWN_TT or "Show Pawn upgrade percentages, Pawn Upgrades Only filter, and Pawn % sorting. Turn off to skip Pawn scoring for fastest pure stat searches."
+        )
+        Settings.RegisterAddOnCategory(category)
+        if category and category.GetID then
+            settingsCategoryID = category:GetID()
+        end
+    end
+
+    if SlashCmdList then
+        _G["SLASH_FOREVERGEARSCANNER1"] = "/fgs"
+        _G["SLASH_FOREVERGEARSCANNER2"] = "/gearscanner"
+        SlashCmdList["FOREVERGEARSCANNER"] = function(msg)
+            local cmd = string.lower(string.match(msg or "", "^%s*(.-)%s*$"))
+            if cmd == "cleardb" then
+                if AGS.ClearItemDB then AGS:ClearItemDB() end
+                if print then print(L.CMD_DB_CLEARED or "Forever Gear Scanner: Local Item DB cleared.") end
+            elseif settingsCategoryID and Settings and Settings.OpenToCategory then
+                Settings.OpenToCategory(settingsCategoryID)
+            end
+        end
     end
 end
 

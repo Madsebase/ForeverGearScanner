@@ -10,7 +10,7 @@
 ## X-Curse-Project-ID: 1802449
 ## IconTexture: Interface\AddOns\ForeverGearScanner\Textures\Logo
 ## OptionalDependencies: Pawn, Auctionator
-## SavedVariables: ForeverGearScannerCache, ForeverGearScannerItemDB
+## SavedVariables: ForeverGearScannerCache, ForeverGearScannerItemDB, ForeverGearScannerSettings
 
 locale.lua
 core.lua

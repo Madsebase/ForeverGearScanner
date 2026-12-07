@@ -51,6 +51,7 @@ f:RegisterEvent("AUCTION_HOUSE_PURCHASE_COMPLETED")
 f:RegisterEvent("AUCTION_HOUSE_SHOW_ERROR")
 f:RegisterEvent("UI_ERROR_MESSAGE")
 f:RegisterEvent("PLAYER_REGEN_ENABLED")
+f:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
 
 local SCAN_STATE_IDLE              = 0
 local SCAN_STATE_BROWSING          = 1
@@ -898,10 +899,94 @@ local function ParseHyperlinkTooltip(itemLink, baseIlvl)
 end
 
 ---------------------------------------------------------------------------
--- Pawn Integration (OptionalDependency)
+-- Settings & Pawn Integration (OptionalDependency + 2-Tier O(1) Cache)
 ---------------------------------------------------------------------------
-function AGS:HasPawn()
+local PAWN_ITEM_CACHE_MAX = 15000
+local pawnItemDataCache = {}
+local pawnItemDataCount = 0
+local pawnUpgradeCache = {}
+local pawnHooked = false
+local ExtractVariantKey -- forward declaration (defined below in Item DB section)
+
+local function GetSettings()
+    local s = _G["ForeverGearScannerSettings"]
+    if type(s) ~= "table" then
+        s = { enablePawn = true }
+        _G["ForeverGearScannerSettings"] = s
+    end
+    if s.enablePawn == nil then
+        s.enablePawn = true
+    end
+    return s
+end
+AGS.GetSettings = GetSettings
+
+function AGS:IsPawnInstalled()
     return (PawnIsReady and PawnIsReady() and PawnGetItemData and PawnIsItemAnUpgrade) and true or false
+end
+
+function AGS:HasPawn()
+    if GetSettings().enablePawn == false then return false end
+    return self:IsPawnInstalled()
+end
+
+local function ClearPawnUpgradeCache()
+    pawnUpgradeCache = {}
+end
+
+local function ClearPawnScaleValues()
+    pawnUpgradeCache = {}
+    for _, itemData in pairs(pawnItemDataCache) do
+        if type(itemData) == "table" then
+            itemData.Values = nil
+        end
+    end
+end
+
+local function ClearAllPawnCaches()
+    pawnItemDataCache = {}
+    pawnItemDataCount = 0
+    pawnUpgradeCache = {}
+end
+
+local function TryHookPawn()
+    if pawnHooked or not hooksecurefunc then return end
+    if not (PawnGetItemData and PawnIsItemAnUpgrade) then return end
+    pawnHooked = true
+    for _, fnName in ipairs({ "PawnInvalidateBestItems", "PawnInvalidateBestItemsForScale", "PawnCheckInventoryForUpgrades" }) do
+        if type(_G[fnName]) == "function" then
+            hooksecurefunc(fnName, ClearPawnUpgradeCache)
+        end
+    end
+    if type(_G["PawnClearCacheValuesOnly"]) == "function" then
+        hooksecurefunc("PawnClearCacheValuesOnly", ClearPawnScaleValues)
+    end
+    if type(_G["PawnClearCache"]) == "function" then
+        hooksecurefunc("PawnClearCache", ClearAllPawnCaches)
+    end
+end
+
+function AGS:SetPawnEnabled(enabled)
+    local s = GetSettings()
+    s.enablePawn = enabled and true or false
+    if not s.enablePawn then
+        self.Filters.upgradesOnly = false
+        self.Filters.pawnScale = nil
+        if self.SortKey == "pawn" then
+            self.SortKey = "buyout"
+            self.SortDescending = false
+        end
+        for _, item in ipairs(self.RawResults) do
+            item.pawnUpgrade = 0
+            item.pawnScale = nil
+            item.pawnExisting = nil
+            item.pawnUpgrades = nil
+        end
+    end
+    if self.UI and self.UI.RefreshPawnControls then
+        self.UI:RefreshPawnControls()
+    end
+    self:RebuildResults()
 end
 
 function AGS:GetVisiblePawnScales()
@@ -947,11 +1032,49 @@ local function EvaluatePawnUpgrade(itemLink, itemID)
     local linkToCheck = itemLink or (itemID and ("item:" .. itemID))
     if not linkToCheck then return 0, nil, nil, nil end
 
-    local ok, itemData = pcall(PawnGetItemData, linkToCheck)
-    if not ok or not itemData then return 0, nil, nil, nil end
+    local vkey = (ExtractVariantKey and ExtractVariantKey(linkToCheck)) or (itemID and tostring(itemID)) or linkToCheck
+
+    -- Tier 2: O(1) upgrade-result cache (cleared on equip/inventory/scale changes)
+    local cachedUp = pawnUpgradeCache[vkey]
+    if cachedUp ~= nil then
+        if cachedUp == false then return 0, nil, nil, nil end
+        local pct, scale, existing = PickPawnUpgrade(cachedUp, AGS.Filters.pawnScale)
+        return pct, scale, existing, cachedUp
+    end
+
+    -- Tier 1: O(1) Pawn ItemData cache (survives gear equips; bypasses Pawn's 300-slot linear FIFO)
+    local itemData = pawnItemDataCache[vkey]
+    if itemData == false then
+        pawnUpgradeCache[vkey] = false
+        return 0, nil, nil, nil
+    end
+    if itemData == nil then
+        local ok, data = pcall(PawnGetItemData, linkToCheck)
+        if not ok then return 0, nil, nil, nil end
+        if data then
+            -- shortcut: full reset at 15k entries avoids LRU overhead; upgrade to LRU if realm gear variants exceed 15k in one session
+            if pawnItemDataCount >= PAWN_ITEM_CACHE_MAX then
+                pawnItemDataCache = {}
+                pawnItemDataCount = 0
+            end
+            pawnItemDataCache[vkey] = data
+            pawnItemDataCount = pawnItemDataCount + 1
+            itemData = data
+        else
+            -- Only cache negative nil when WoW's item cache already has the item (genuine zero-stat item)
+            if C_Item and C_Item.GetItemInfo and select(2, C_Item.GetItemInfo(linkToCheck)) ~= nil then
+                pawnItemDataCache[vkey] = false
+                pawnUpgradeCache[vkey] = false
+            end
+            return 0, nil, nil, nil
+        end
+    end
 
     local okUp, upgradeTable = pcall(PawnIsItemAnUpgrade, itemData)
-    if not okUp or not upgradeTable or #upgradeTable == 0 then return 0, nil, nil, nil end
+    if not okUp or not upgradeTable or #upgradeTable == 0 then
+        pawnUpgradeCache[vkey] = false
+        return 0, nil, nil, nil
+    end
 
     local byScale = {}
     for _, entry in ipairs(upgradeTable) do
@@ -964,6 +1087,11 @@ local function EvaluatePawnUpgrade(itemLink, itemID)
             }
         end
     end
+    if next(byScale) == nil then
+        pawnUpgradeCache[vkey] = false
+        return 0, nil, nil, nil
+    end
+    pawnUpgradeCache[vkey] = byScale
     local pct, scale, existing = PickPawnUpgrade(byScale, AGS.Filters.pawnScale)
     return pct, scale, existing, byScale
 end
@@ -1174,7 +1302,7 @@ end
 
 -- Normalize an itemLink into a deterministic stat-bearing key (itemID + suffixID + sorted bonusIDs + modifiers),
 -- stripping per-auction uniqueID, linkLevel, and specID noise so identical rolls share 1 DB record.
-local function ExtractVariantKey(itemLink)
+ExtractVariantKey = function(itemLink)
     local parts = SplitItemPayload(itemLink)
     if not parts or not parts[1] or parts[1] == "" then return nil end
     local itemID = parts[1]
@@ -1261,6 +1389,7 @@ function AGS:ClearItemDB()
     db.items = {}
     sessionUnusableCache = {}
     sessionSubTypeUnusable = {}
+    ClearAllPawnCaches()
 end
 
 function AGS:GetItemDBInfo()
@@ -3148,7 +3277,10 @@ local function OnUpdate(self, elapsed)
             end
         else
             if AGS.UI then
-                AGS.UI:SetStatus(string.format(L.STATUS_PARSING or "Parsing tooltips... (%d / %d, %d matches)", scanState.batchIndex - 1, #batch, #AGS.Results))
+                local statusFmt = CanUsePawnFastPath()
+                    and (L.STATUS_CHECKING_PAWN or "Checking Pawn upgrades... (%d / %d, %d matches)")
+                    or (L.STATUS_PARSING or "Parsing tooltips... (%d / %d, %d matches)")
+                AGS.UI:SetStatus(string.format(statusFmt, scanState.batchIndex - 1, #batch, #AGS.Results))
             end
         end
     end
@@ -3236,12 +3368,19 @@ f:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
         local loadedName = ...
         if loadedName == addonName then
+            GetSettings()
             PruneLinkCache()
             PruneItemDB()
             BuildSuffixLookupTable()
             TryHookAuctionator()
+            TryHookPawn()
+            if AGS.UI and AGS.UI.RegisterSettings then
+                AGS.UI:RegisterSettings()
+            end
         elseif loadedName == "Auctionator" then
             TryHookAuctionator()
+        elseif loadedName == "Pawn" then
+            TryHookPawn()
         end
     elseif event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" then
         local interactionType = ...
@@ -3448,6 +3587,8 @@ f:SetScript("OnEvent", function(self, event, ...)
                 AGS.UI:SetStatus(string.format(L.STATUS_NO_BUYOUT or "No active buyout listing found for %s.", pendingBuy.link or pendingBuy.name))
             end
         end
+    elseif event == "PLAYER_EQUIPMENT_CHANGED" then
+        ClearPawnUpgradeCache()
     elseif event == "PLAYER_REGEN_ENABLED" then
         if AGS.UI and AGS.UI.OnCombatEnded then
             AGS.UI:OnCombatEnded()
