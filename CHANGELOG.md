@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.5.0
+
+### New Features
+- **Added a persistent Local Item Database:** Gear stats learned during your searches and after Full AH Scans (including Auctionator full scans) are now saved locally across `/reload` and game sessions. Repeat searches stay 100% live against the Auction House while skipping redundant tooltip reading on known items, and the database automatically resets if a game patch changes item data.
+- **Added a fast 2-tier Pawn upgrade cache:** Pawn item data and upgrade scores are now cached per session (well beyond Pawn's built-in 300-item cache), removing duplicate Pawn checks. Buying and equipping a new upgrade – or editing your Pawn scales – refreshes your upgrade scores immediately on the next scan without re-reading item tooltips.
+- **Added a Settings menu and `/fgs` slash command:** Open **Options -> AddOns -> Forever Gear Scanner** (or type `/fgs`) to toggle **Pawn integration** on or off live without reloading your UI (handy if you want the fastest pure stat searches while Pawn is installed). You can also run `/fgs cleardb` to clear the Local Item Database anytime.
+
+### Improvements
+- **Improved live listing accuracy:** Searches always query the live Auction House so unlisted gear never appears. Single-listing items now trust the live Auction House roll directly instead of older Full AH Scan snapshots, and fresh Full AH Scans (and Auctionator full scans) replace previous snapshots cleanly so sold-out variants are cleared out right away while a failed or timed-out scan keeps your previous snapshot intact.
+- **Improved background learning after Full AH Scans:** After a Full AH Scan or Auctionator full scan finishes, unseen gear variants are quietly learned into your Local Item Database during idle frames (pausing automatically while you search or enter combat), and hovering **Full AH Scan** now shows how many gear variants are stored in your Local Item Database.
+- **Improved scan status messages and button sizing:** **Pawn Upgrades Only** searches now display *"Checking Pawn upgrades..."* while evaluating results, and the **Full AH Scan** button automatically widens for longer non-English labels so text never clips.
+
+### Bug Fixes
+- **Fixed a bug where** searching for **Two-Hand** or **Thrown** weapons with Category set to **Any Equipment** returned no results.
+- **Fixed a bug where** clicking **Buyout** on a resolved random-enchant item (such as *"of the Owl"*) could arm a different random-enchant variant if your exact variant had just sold out, or fail to match an identical copy posted by another seller or after leveling up.
+- **Fixed a bug where** setting a **Max Armour**, **Max DPS**, or **Max Damage** cap under **Any Equipment** still showed items with zero armor or zero weapon damage.
+- **Fixed a bug where** searching by weapon base stats (`DPS`, `Speed`, `Min Damage`, `Max Damage`) or searching for a stat on fixed-stat or hybrid gear could hide valid items whose name shared a random-enchant suffix (such as *"of Power"* or *"of the Bear"*).
+- **Fixed a bug where** shrinking search results while scrolled down the list could leave the results pane looking blank until you scrolled back up.
+- **Fixed a bug where** switching **Pawn Spec** live after a **Pawn Upgrades Only** search could miss upgrades for your other specs.
+- **Fixed a bug where** selecting **Armor -> Cosmetic** with **Back**, **Shirt**, or **Tabard** dropped the Cosmetic filter, or **Weapon -> Miscellaneous** offered **Wands** in the Slot menu.
+- **Fixed a bug where** closing the Auction House during combat while the list was expanded could leave the Auction House window tall instead of restoring its normal height once combat ended.
+- **Fixed a bug where** elemental wand and weapon damage tooltips on non-English clients (such as German) were not always parsed, and large numbers with thousands separators (like `1,200` or `1.200`) could be misread in stat filters.
+
+### Update Notes
+- Restart World of Warcraft once after updating (instead of only using `/reload`) so the game registers the new Local Item Database and Settings storage. After restarting, running one **Full AH Scan** will begin populating your Local Item Database automatically.
+
 ## v1.4.0
 
 ### New Features
