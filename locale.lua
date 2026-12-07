@@ -52,13 +52,13 @@ function AGS.ParseNumber(str, allowDecimal)
             str = string.gsub(str, ",", "")
         end
     elseif hasComma then
-        if allowDecimal or not string.match(str, "^%d+,%d%d%d$") then
-            str = string.gsub(str, ",", ".")
-        else
+        if string.match(str, "^%d+,%d%d%d$") then
             str = string.gsub(str, ",", "")
+        else
+            str = string.gsub(str, ",", ".")
         end
     elseif hasDot then
-        if not allowDecimal and string.match(str, "^%d+%.%d%d%d$") then
+        if string.match(str, "^%d+%.%d%d%d$") then
             str = string.gsub(str, "%.", "")
         end
     end

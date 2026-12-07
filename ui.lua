@@ -99,6 +99,9 @@ do
         end
         if WS.Wand ~= nil then WEAPON_SUBCLASS_SLOTS[WS.Wand] = MakeSlotList("SLOT_WAND") end
         if WS.Thrown ~= nil then WEAPON_SUBCLASS_SLOTS[WS.Thrown] = MakeSlotList("INVTYPE_THROWN") end
+        if WS.Generic ~= nil then
+            WEAPON_SUBCLASS_SLOTS[WS.Generic] = MakeSlotList("INVTYPE_WEAPON", "INVTYPE_2HWEAPON", "INVTYPE_WEAPONMAINHAND", "INVTYPE_WEAPONOFFHAND")
+        end
     end
 end
 
@@ -148,7 +151,6 @@ local WEAPON_SLOT_SET = {
 local ZERO_ARMOR_SLOTS = {
     INVTYPE_NECK = true, INVTYPE_FINGER = true, INVTYPE_TRINKET = true,
     INVTYPE_HOLDABLE = true, INVTYPE_RELIC = true, INVTYPE_BODY = true, INVTYPE_TABARD = true,
-    SLOT_WAND = true,
 }
 
 local PREDEFINED_STATS = {
@@ -1666,9 +1668,10 @@ RefreshVisibleCards = function()
     local visibleCount = GetVisibleCardCount()
     EnsureCardPool(visibleCount)
     local totalResults = #AGS.Results
-    local offset = FauxScrollFrame_GetOffset(resultScrollFrame)
-
     FauxScrollFrame_Update(resultScrollFrame, totalResults, visibleCount, CARD_HEIGHT)
+    local offset = FauxScrollFrame_GetOffset(resultScrollFrame) or 0
+    local maxOffset = math.max(0, totalResults - visibleCount)
+    if offset > maxOffset then offset = maxOffset end
 
     local cardWidth = rightPanel:GetWidth() - 35
     for i = 1, #cards do
@@ -1725,13 +1728,17 @@ end
 
 local EXPAND_ICON = "Interface\\AddOns\\ForeverGearScanner\\Textures\\IconExpand.tga"
 local COLLAPSE_ICON = "Interface\\AddOns\\ForeverGearScanner\\Textures\\IconCollapse.tga"
+local pendingRestoreHeight = nil
 
 local function ToggleExpandHeight(forceCollapse)
     if not AuctionHouseFrame then return end
     if forceCollapse == true or isExpanded then
         if savedAHHeight and not expandFallback then
-            if not (InCombatLockdown and InCombatLockdown()) then
+            if InCombatLockdown and InCombatLockdown() then
+                pendingRestoreHeight = savedAHHeight
+            else
                 AuctionHouseFrame:SetHeight(savedAHHeight)
+                pendingRestoreHeight = nil
             end
         end
         if expandFallback and mainFrame then
@@ -1753,6 +1760,7 @@ local function ToggleExpandHeight(forceCollapse)
     local targetH = ahTop and math.floor(ahTop - 46) or math.floor((((UIParent and UIParent.GetHeight and UIParent:GetHeight()) or 800)) - 96)
     if targetH <= curH + 10 then return end
 
+    pendingRestoreHeight = nil
     savedAHHeight = curH
     if InCombatLockdown and InCombatLockdown() then
         if mainFrame then
@@ -1775,6 +1783,13 @@ end
 
 function UI:RestoreExpandedHeight()
     ToggleExpandHeight(true)
+end
+
+function UI:OnCombatEnded()
+    if pendingRestoreHeight and AuctionHouseFrame and not (InCombatLockdown and InCombatLockdown()) and not isExpanded then
+        AuctionHouseFrame:SetHeight(pendingRestoreHeight)
+        pendingRestoreHeight = nil
+    end
 end
 
 function UI:SetFullScanProgress(active, pct)
@@ -2066,6 +2081,10 @@ function UI:Initialize()
     btnFullScan.progressFill:SetColorTexture(0.18, 0.56, 0.88, 0.45)
     btnFullScan.progressFill:Hide()
     btnFullScan:SetText(L.BTN_FULL_SCAN or "Full AH Scan")
+    local fsTextW = btnFullScan.GetTextWidth and btnFullScan:GetTextWidth() or 0
+    if fsTextW + 20 > 112 then
+        btnFullScan:SetWidth(math.min(180, math.ceil(fsTextW + 20)))
+    end
     btnFullScan:SetScript("OnClick", function()
         if AGS.StartFullScan then AGS:StartFullScan() end
     end)
