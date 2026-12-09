@@ -1861,27 +1861,6 @@ function UI:RegisterSettings()
             setting,
             L.OPT_SETTINGS_PAWN_TT or "Show Pawn upgrade percentages, Pawn Upgrades Only filter, and Pawn % sorting. Turn off to skip Pawn scoring for fastest pure stat searches."
         )
-        local refreshSetting = Settings.RegisterAddOnSetting(
-            category,
-            "ForeverGearScanner_refreshPricesOnSearch",
-            "refreshPricesOnSearch",
-            db,
-            "boolean",
-            L.OPT_SETTINGS_REFRESH_PRICES or "Always refresh live prices after Search",
-            false
-        )
-        if refreshSetting and refreshSetting.SetValueChangedCallback then
-            refreshSetting:SetValueChangedCallback(function()
-                local val = (refreshSetting.GetValue and refreshSetting:GetValue())
-                if val == nil then val = db.refreshPricesOnSearch end
-                db.refreshPricesOnSearch = val and true or false
-            end)
-        end
-        Settings.CreateCheckbox(
-            category,
-            refreshSetting,
-            L.OPT_SETTINGS_REFRESH_PRICES_TT or "Automatically queries live Auction House buyouts for matching items after each Search (no Full AH Scan needed). You can also click Refresh Prices or Shift-click Search anytime."
-        )
         Settings.RegisterAddOnCategory(category)
         if category and category.GetID then
             settingsCategoryID = category:GetID()
@@ -2239,7 +2218,6 @@ function UI:Initialize()
     end
     btnRefresh:SetScript("OnClick", function()
         if autoCompleteFrame then autoCompleteFrame:Hide() end
-        hasSearched = true
         SyncFiltersFromUI()
         if AGS.RefreshCurrentResults then AGS:RefreshCurrentResults() end
     end)
@@ -2259,13 +2237,12 @@ function UI:Initialize()
         if autoCompleteFrame then autoCompleteFrame:Hide() end
         hasSearched = true
         SyncFiltersFromUI()
-        local forceRefresh = (IsShiftKeyDown and IsShiftKeyDown()) and true or false
-        if AGS.StartSearch then AGS:StartSearch(forceRefresh) end
+        if AGS.StartSearch then AGS:StartSearch() end
     end)
     btnSearch:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOPLEFT")
         GameTooltip:SetText(L.BTN_SEARCH or "Search", 1, 0.82, 0)
-        GameTooltip:AddLine(L.TT_SEARCH_LIVE or "Searches the live Auction House and uses your Local Item DB to skip re-parsing known gear. Hold Shift while clicking to force-refresh live prices.", 1, 1, 1, true)
+        GameTooltip:AddLine(L.TT_SEARCH_LIVE or "Searches the live Auction House and uses your Local Item DB to skip re-parsing known gear.", 1, 1, 1, true)
         GameTooltip:Show()
     end)
     btnSearch:SetScript("OnLeave", function() GameTooltip:Hide() end)
