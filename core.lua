@@ -1733,17 +1733,17 @@ local function RecordCachedLink(itemID, itemLink, ilvl, price, nameHint, targetI
     end
 
     local vkey = ExtractVariantKey(itemLink)
-    local removedOld = false
-    if replacePrice and bucket[itemLink] == nil and vkey then
+    local hadExact = (bucket[itemLink] ~= nil)
+    local removedCount = 0
+    if replacePrice and vkey then
         for oldLink in pairs(bucket) do
-            if ExtractVariantKey(oldLink) == vkey then
+            if oldLink ~= itemLink and ExtractVariantKey(oldLink) == vkey then
                 bucket[oldLink] = nil
-                removedOld = true
+                removedCount = removedCount + 1
             end
         end
     end
 
-    local isNew = (bucket[itemLink] == nil) and (not removedOld)
     local resolvedIlvl = ResolveTrueItemLevel(itemLink, ilvl)
     local displayName = ExtractLinkDisplayName(itemLink) or nameHint or ""
     local existing = bucket[itemLink]
@@ -1764,9 +1764,12 @@ local function RecordCachedLink(itemID, itemLink, ilvl, price, nameHint, targetI
         price = bestPrice,
         updatedAt = GetNowEpoch(),
     }
-    if not targetItems and isNew then
-        rc.variantCount = (rc.variantCount or 0) + 1
-        if not AGS.IsFullScanning and not scanState.auctionatorIngestQueue and rc.variantCount > CACHE_MAX_ITEMS + 500 then
+    if not targetItems then
+        local delta = (hadExact and 0 or 1) - removedCount
+        if delta ~= 0 then
+            rc.variantCount = math.max(0, (rc.variantCount or 0) + delta)
+        end
+        if delta > 0 and not AGS.IsFullScanning and not scanState.auctionatorIngestQueue and rc.variantCount > CACHE_MAX_ITEMS + 500 then
             PruneLinkCache()
         end
     end
@@ -2722,14 +2725,17 @@ end
 -- Background Auto-Resolution & Batched Processing OnUpdate
 ---------------------------------------------------------------------------
 local function UpdateResolveStatus()
-    if AGS.IsScanning or scanState.pendingBuyItem or not AGS.UI or not AGS.UI.SetStatus then return end
     local remaining = #scanState.resolveQueue + (scanState.pendingResolveItem and 1 or 0)
-    if (scanState.refreshTotal or 0) > 0 then
+    local wasRefresh = (scanState.refreshTotal or 0) > 0
+    if wasRefresh and remaining == 0 then
+        scanState.refreshTotal = 0
+        scanState.refreshDone = 0
+    end
+    if AGS.IsScanning or scanState.pendingBuyItem or not AGS.UI or not AGS.UI.SetStatus then return end
+    if wasRefresh then
         if remaining > 0 then
             AGS.UI:SetStatus(string.format(L.STATUS_REFRESHING or "Refreshing live prices... (%d / %d)", scanState.refreshDone or 0, scanState.refreshTotal or 0))
         else
-            scanState.refreshTotal = 0
-            scanState.refreshDone = 0
             AGS.UI:SetStatus(string.format(L.STATUS_REFRESH_DONE or "Refreshed live prices (%d matching items).", #AGS.Results))
         end
         return
@@ -2915,9 +2921,14 @@ function AGS:RefreshCurrentResults()
     end
     EnqueueList(self.Results)
     EnqueueList(self.RawResults)
+    local clearedReady = false
     for _, item in ipairs(self.RawResults) do
+        if item.readyAuctionID then clearedReady = true end
         item.readyAuctionID = nil
         item.readyBuyoutAmount = nil
+    end
+    if clearedReady and self.UI and self.UI.UpdateResults then
+        self.UI:UpdateResults()
     end
     if #scanState.resolveQueue == 0 then return false end
 
@@ -3714,7 +3725,7 @@ f:SetScript("OnEvent", function(self, event, ...)
                             if maxBuyout > 0 and item.buyoutPrice > maxBuyout then
                                 table.remove(AGS.RawResults, i)
                             end
-                        elseif isComplete then
+                        elseif isComplete and (not firstBuyout or next(bestByVk) ~= nil) then
                             table.remove(AGS.RawResults, i)
                         end
                     end
