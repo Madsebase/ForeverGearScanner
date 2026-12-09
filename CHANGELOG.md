@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.5.1
+
+### New Features
+- **Added a Refresh Prices button** in the top bar so you can re-check live Auction House buyouts for your current search results right away without running a Full AH Scan.
+
+### Bug Fixes
+- **Fixed a bug where** cached random-enchant gear could stay stuck showing an older, cheaper price after that listing sold out – checking an item, hovering it, or clicking **Refresh Prices** now updates its cached price to the current live buyout and clears out sold-out variants automatically.
+- **Fixed a bug where** items whose live buyout rose above your **Max price** cap during auto-resolution or price refresh could remain in the results list.
+
 ## v1.5.0
 
 ### New Features
