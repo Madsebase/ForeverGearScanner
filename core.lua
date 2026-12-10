@@ -66,6 +66,8 @@ local CACHE_TTL_SECONDS           = 1800 -- 30 min snapshot retention across /re
 local CACHE_MAX_ITEMS             = 6000
 local CACHE_VERSION               = 2
 local MAX_CACHED_VARIANTS_PER_ITEM = 15
+local STALE_PRICE_AGE_SECONDS     = 60 -- auto-refresh multi-variant cached prices older than 60s
+local AUTO_REFRESH_MAX_KEYS       = 35 -- cap per-search auto-refresh to protect AH SendSearchQuery throttle
 
 local ITEM_DB_VERSION             = 1
 local ITEM_DB_MAX_ENTRIES         = 20000
@@ -1169,7 +1171,7 @@ local function SlotMatchesFilter(invTypeFilter, itemSlot, classID, subClassID)
     return itemSlot == invTypeFilter
 end
 
-local function PassesBaseFilter(item, ignoreUpgradesOnly)
+local function PassesBaseFilter(item, ignoreUpgradesOnly, ignoreMaxBuyout)
     local fl = AGS.Filters
 
     -- Gear-only: reject items without an equipment slot
@@ -1195,7 +1197,7 @@ local function PassesBaseFilter(item, ignoreUpgradesOnly)
 
     -- Price filter (require buyable price)
     if item.buyoutPrice <= 0 then return false end
-    if fl.maxBuyout > 0 and item.buyoutPrice > fl.maxBuyout then return false end
+    if not ignoreMaxBuyout and fl.maxBuyout > 0 and item.buyoutPrice > fl.maxBuyout then return false end
 
     -- Pawn Upgrades Only filter
     if not ignoreUpgradesOnly and fl.upgradesOnly and (item.pawnUpgrade or 0) <= 0 then return false end
@@ -2775,12 +2777,31 @@ local function StartResolveQueue()
     end)
 
     scanState.resolveQueue = {}
+    local seenRefreshKeys = {}
+    local refreshQueued = 0
     local limit = math.min(#candidates, scanState.resolveMaxPerScan or 45)
     for i = 1, limit do
         local it = candidates[i]
-        if it and not it.resolvedItemLink and not it.inspectFailed and not it.inspectQueried then
-            table.insert(scanState.resolveQueue, it)
+        if it then
+            if it._needsPriceRefresh then
+                local k = it.itemKey
+                if k and k.itemID and refreshQueued < AUTO_REFRESH_MAX_KEYS then
+                    local sig = tostring(k.itemID) .. ":" .. tostring(k.itemLevel or 0) .. ":" .. tostring(k.itemSuffix or 0)
+                    if not seenRefreshKeys[sig] then
+                        seenRefreshKeys[sig] = true
+                        refreshQueued = refreshQueued + 1
+                        table.insert(scanState.resolveQueue, { itemKey = k, _refreshPrice = true })
+                    end
+                end
+            elseif not it.resolvedItemLink and not it.inspectFailed and not it.inspectQueried then
+                table.insert(scanState.resolveQueue, it)
+            end
         end
+    end
+
+    if refreshQueued > 0 and #scanState.resolveQueue == refreshQueued then
+        scanState.refreshTotal = refreshQueued
+        scanState.refreshDone = 0
     end
 
     scanState.resolveWaitUntil = GetTime() + 0.15
@@ -2959,15 +2980,19 @@ local function CloneItemForVariant(baseItem, variant)
 end
 
 local function EnqueueResolvedOrInspectable(item)
-    if PassesBaseFilter(item, true) then
+    local allowOverBudget = item._overBudgetCandidate and true or false
+    if PassesBaseFilter(item, true, allowOverBudget) then
         if PassesStatFilters(item) then
             ApplyPawnUpgrade(item, item.resolvedItemLink or item.sampleLink or item.link)
             table.insert(AGS.RawResults, item)
-            if not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0 then
+            local priceOK = (AGS.Filters.maxBuyout or 0) <= 0 or (item.buyoutPrice or 0) <= AGS.Filters.maxBuyout
+            if priceOK and (not AGS.Filters.upgradesOnly or (item.pawnUpgrade or 0) > 0) then
                 table.insert(AGS.Results, item)
             end
             if NeedsStatsInspect(item) then
                 QueueResolveCandidate(item, 1)
+            elseif item._needsPriceRefresh then
+                QueueResolveCandidate(item, priceOK and 1 or 2)
             end
         elseif NeedsStatsInspect(item) and #AGS.Filters.stats > 0
             and SuffixMightMatchStats(item.name, AGS.Filters.stats, item.parsed) then
@@ -2998,9 +3023,12 @@ local function ProcessBrowseItemWithCache(item)
 
     local fl = AGS.Filters
     local isSingle = (#variants == 1)
+    local nowEpoch = GetNowEpoch()
     for _, v in ipairs(variants) do
         local vPrice = (not isSingle and v.price and v.price > (item.buyoutPrice or 0)) and v.price or (item.buyoutPrice or 0)
-        local priceOK = (not fl.maxBuyout or fl.maxBuyout <= 0 or vPrice <= fl.maxBuyout)
+        local isStalePrice = (not isSingle) and (not v.updatedAt or (nowEpoch - v.updatedAt) > STALE_PRICE_AGE_SECONDS)
+        local cachedOverBudget = (fl.maxBuyout and fl.maxBuyout > 0) and (vPrice > fl.maxBuyout)
+        local priceOK = (not cachedOverBudget) or isStalePrice
         local statOK = true
         if priceOK and #fl.stats > 0 then
             -- If exact rolled stats are already in ItemDB, skip suffix-name guessing so hybrid base+suffix items are never dropped
@@ -3016,6 +3044,12 @@ local function ProcessBrowseItemWithCache(item)
             end
             if not pawnFast or pUpgrades then
                 local target = isSingle and item or CloneItemForVariant(item, v)
+                if isStalePrice then
+                    target._needsPriceRefresh = true
+                    if cachedOverBudget then
+                        target._overBudgetCandidate = true
+                    end
+                end
                 if pUpgrades then
                     target.pawnUpgrade = pPct
                     target.pawnScale = pScale
