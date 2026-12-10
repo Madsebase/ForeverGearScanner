@@ -1710,7 +1710,7 @@ function UI:UpdateResults()
             FauxScrollFrame_Update(resultScrollFrame, 0, GetVisibleCardCount(), CARD_HEIGHT)
         end
         if emptyText then
-            if AGS.IsScanning then
+            if AGS.IsScanning or AGS.IsRefreshing then
                 emptyText:Hide()
             else
                 emptyText:SetText(hasSearched and (L.EMPTY_NONE or "No matching gear found. Try broadening your filters.") or (L.EMPTY_INITIAL or "Select filters on the left and click Search."))
