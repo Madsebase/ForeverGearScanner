@@ -254,7 +254,7 @@ local ddQuality, ddCategory, ddSubtype, ddSlot, ddPawnSpec
 local reqSection, lblPawnSpec
 local settingsRegistered = false
 local settingsCategoryID = nil
-local editWeaponMin, editWeaponMax, editDpsMin, editDpsMax, editSpeedMin, editSpeedMax
+local editName, editWeaponMin, editWeaponMax, editDpsMin, editDpsMax, editSpeedMin, editSpeedMax
 local editArmorMin, editArmorMax
 local editReqLevelMin, editReqLevelMax
 local checkUsableOnly, checkPawnUpgrades, editBuyoutGold, editBuyoutSilver, editBuyoutCopper
@@ -416,12 +416,12 @@ local function RegisterEditBoxTabNav(edit)
     end)
 end
 
-local function CreateCleanEditBox(parent, width, height, placeholder)
+local function CreateCleanEditBox(parent, width, height, placeholder, name)
     local frame = CreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
     frame:SetSize(width, height or 20)
     ApplyBackdrop(frame, EDITBOX_BACKDROP, 0.02, 0.02, 0.02, 0.9, 0.35, 0.35, 0.35, 0.9)
 
-    local edit = CreateFrame("EditBox", nil, frame)
+    local edit = CreateFrame("EditBox", name, frame)
     edit:SetAllPoints(frame)
     edit:SetTextInsets(5, 5, 0, 0)
     edit:SetFontObject("GameFontHighlightSmall")
@@ -663,12 +663,24 @@ end
 -- Filter Sections
 ---------------------------------------------------------------------------
 local function CreateTypeFilters(parent)
-    local c = CreateCollapsibleSection(parent, L.SEC_TYPE or "Type Filters", 104)
+    local c = CreateCollapsibleSection(parent, L.SEC_TYPE or "Type Filters", 129)
+
+    -- Name
+    CreateLabel(c, L.LBL_NAME or "Name:", 5, -4)
+    editName = CreateCleanEditBox(c, 130, 20, L.PH_NAME or "Item name...", "FGS_EditName")
+    editName:GetParent():SetPoint("TOPLEFT", 76, -1)
+    editName:SetScript("OnEnterPressed", function(self)
+        self:ClearFocus()
+        if btnSearch then
+            local onClick = btnSearch:GetScript("OnClick")
+            if onClick then onClick(btnSearch) end
+        end
+    end)
 
     -- Rarity
-    CreateLabel(c, L.LBL_RARITY or "Rarity:", 5, -4)
+    CreateLabel(c, L.LBL_RARITY or "Rarity:", 5, -29)
     ddQuality = CreateFrame("Frame", "FGS_DDQuality", c, "UIDropDownMenuTemplate")
-    ddQuality:SetPoint("TOPLEFT", 58, -1)
+    ddQuality:SetPoint("TOPLEFT", 58, -26)
     UIDropDownMenu_SetWidth(ddQuality, 124)
     UIDropDownMenu_Initialize(ddQuality, function()
         local anyText = L.OPT_ANY or "Any"
@@ -700,9 +712,9 @@ local function CreateTypeFilters(parent)
     UIDropDownMenu_SetText(ddQuality, L.OPT_ANY or "Any")
 
     -- Category (Weapon / Armor only)
-    CreateLabel(c, L.LBL_CAT or "Cat:", 5, -29)
+    CreateLabel(c, L.LBL_CAT or "Cat:", 5, -54)
     ddCategory = CreateFrame("Frame", "FGS_DDCategory", c, "UIDropDownMenuTemplate")
-    ddCategory:SetPoint("TOPLEFT", 58, -26)
+    ddCategory:SetPoint("TOPLEFT", 58, -51)
     UIDropDownMenu_SetWidth(ddCategory, 124)
     UIDropDownMenu_Initialize(ddCategory, function()
         local anyEquip = L.OPT_ANY_EQUIP or "Any Equipment"
@@ -742,9 +754,9 @@ local function CreateTypeFilters(parent)
     UIDropDownMenu_SetText(ddCategory, L.OPT_ANY_EQUIP or "Any Equipment")
 
     -- Subcategory
-    CreateLabel(c, L.LBL_SUB or "Sub:", 5, -54)
+    CreateLabel(c, L.LBL_SUB or "Sub:", 5, -79)
     ddSubtype = CreateFrame("Frame", "FGS_DDSubtype", c, "UIDropDownMenuTemplate")
-    ddSubtype:SetPoint("TOPLEFT", 58, -51)
+    ddSubtype:SetPoint("TOPLEFT", 58, -76)
     UIDropDownMenu_SetWidth(ddSubtype, 124)
     UIDropDownMenu_Initialize(ddSubtype, function()
         local anyText = L.OPT_ANY or "Any"
@@ -781,9 +793,9 @@ local function CreateTypeFilters(parent)
     UIDropDownMenu_SetText(ddSubtype, L.OPT_ANY or "Any")
 
     -- Slot
-    CreateLabel(c, L.LBL_SLOT or "Slot:", 5, -79)
+    CreateLabel(c, L.LBL_SLOT or "Slot:", 5, -104)
     ddSlot = CreateFrame("Frame", "FGS_DDSlot", c, "UIDropDownMenuTemplate")
-    ddSlot:SetPoint("TOPLEFT", 58, -76)
+    ddSlot:SetPoint("TOPLEFT", 58, -101)
     UIDropDownMenu_SetWidth(ddSlot, 124)
     UIDropDownMenu_Initialize(ddSlot, function()
         local anyText = L.OPT_ANY or "Any"
@@ -1049,6 +1061,7 @@ end
 local SyncFiltersFromUI
 
 local function ClearFilters()
+    if editName then editName:SetText("") end
     currentQuality = 0; UIDropDownMenu_SetText(ddQuality, L.OPT_ANY or "Any")
     currentClassID = nil; UIDropDownMenu_SetText(ddCategory, L.OPT_ANY_EQUIP or "Any Equipment")
     currentSubClassID = nil; UIDropDownMenu_SetText(ddSubtype, L.OPT_ANY or "Any")
@@ -1086,15 +1099,21 @@ local function ClearFilters()
 end
 
 SyncFiltersFromUI = function()
-    local function getVal(edit, allowDecimal)
+    local function getOptionalVal(edit, allowDecimal)
         local t = edit:GetText()
-        if not t or t == "" then return 0 end
+        if not t then return nil end
+        t = string.match(t, "^%s*(.-)%s*$")
+        if not t or t == "" or not string.find(t, "%d") then return nil end
         if AGS.ParseNumber then return AGS.ParseNumber(t, allowDecimal) end
-        return tonumber(t) or 0
+        return tonumber(t)
+    end
+    local function getVal(edit, allowDecimal)
+        return getOptionalVal(edit, allowDecimal) or 0
     end
 
     local fl = AGS.Filters
-    fl.name = ""
+    local rawName = editName and editName:GetText() or ""
+    fl.name = string.match(rawName, "^%s*(.-)%s*$") or ""
     fl.qualityIndex = currentQuality
     fl.classID = currentClassID
     fl.subClassID = currentSubClassID
@@ -1121,10 +1140,12 @@ SyncFiltersFromUI = function()
     for _, row in ipairs(statFilterRows) do
         local statName = row.editStat:GetText()
         if statName and statName ~= "" then
+            local maxVal = getOptionalVal(row.editMax, true)
             table.insert(fl.stats, {
                 name = statName,
                 min = getVal(row.editMin, true),
-                max = getVal(row.editMax, true)
+                max = maxVal or 0,
+                hasMax = (maxVal ~= nil),
             })
         end
     end
@@ -1562,7 +1583,7 @@ UpdateSortBar = function()
 
     local seenStats = {}
     for _, sf in ipairs((AGS.Filters and AGS.Filters.stats) or {}) do
-        if sf.name and sf.name ~= "" then
+        if sf.name and sf.name ~= "" and not (sf.hasMax and (sf.max or 0) <= 0) then
             local canon = AGS.CanonicalizeStatName and AGS.CanonicalizeStatName(sf.name) or string.lower(sf.name)
             if canon ~= "" and not seenStats[canon] then
                 seenStats[canon] = true

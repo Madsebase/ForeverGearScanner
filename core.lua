@@ -1172,12 +1172,54 @@ local function SlotMatchesFilter(invTypeFilter, itemSlot, classID, subClassID)
     return itemSlot == invTypeFilter
 end
 
+local function MatchesNameFilter(itemName, filterName)
+    if not filterName or filterName == "" then return true end
+    if not itemName or itemName == "" then return false end
+    local lowerItem = string.lower(itemName)
+    local lowerFilter = string.lower(filterName)
+    for word in string.gmatch(lowerFilter, "%S+") do
+        if not string.find(lowerItem, word, 1, true) then
+            return false
+        end
+    end
+    return true
+end
+
+local function BuildBrowseSearchString(filterName)
+    if not filterName or filterName == "" then return "" end
+    local best = ""
+    for word in string.gmatch(filterName, "%S+") do
+        if string.len(word) >= string.len(best) then
+            best = word
+        end
+    end
+    return best
+end
+
+local function IsZeroMaxStatFilter(statF)
+    return statF and statF.hasMax and (statF.max or 0) <= 0
+end
+
+local function HasMaxStatFilter()
+    for _, sf in ipairs(AGS.Filters.stats) do
+        if IsZeroMaxStatFilter(sf) or (sf.max or 0) > 0 then
+            return true
+        end
+    end
+    return false
+end
+
 local function PassesBaseFilter(item, ignoreUpgradesOnly, ignoreMaxBuyout)
     local fl = AGS.Filters
 
     -- Gear-only: reject items without an equipment slot
     local itemSlot = item.equipSlot or ""
     if itemSlot == "" or itemSlot == "INVTYPE_NON_EQUIP" or itemSlot == "INVTYPE_BAG" then return false end
+
+    -- Name-word filter
+    if fl.name and fl.name ~= "" and not MatchesNameFilter(item.name, fl.name) then
+        return false
+    end
 
     -- Quality filter
     if fl.qualityIndex and fl.qualityIndex > 0 then
@@ -1226,6 +1268,11 @@ end
 
 local function MatchesSingleStatFilter(p, statF)
     local val = ResolveStatValue(p, statF.name)
+    if IsZeroMaxStatFilter(statF) then
+        if (statF.min or 0) > 0 then return false end
+        if val then return val <= 0 end
+        return true
+    end
     if val then
         return (statF.min == 0 or val >= statF.min) and (statF.max == 0 or val <= statF.max)
     elseif statF.min == 0 and statF.max == 0 then
@@ -1983,17 +2030,25 @@ local function SuffixMightMatchStats(itemName, statFilters, baseParsed)
     end
 
     for _, sf in ipairs(statFilters) do
-        local canon = CanonicalizeStatName(sf.name)
-        local isRawText = (sf.min == 0 and sf.max == 0)
-        if not WEAPON_BASE_STATS[canon] and not isRawText and not (baseParsed and MatchesSingleStatFilter(baseParsed, sf)) then
-            if not matchedPool[canon] then
-                return false
+        if IsZeroMaxStatFilter(sf) then
+            if (sf.min or 0) > 0 then return false end
+            if baseParsed then
+                local bVal = ResolveStatValue(baseParsed, sf.name)
+                if bVal and bVal > 0 then return false end
             end
-        elseif isRawText and not matchedPool[canon] and not (baseParsed and MatchesSingleStatFilter(baseParsed, sf)) then
-            -- Known canonical stat in raw-text mode (min=0, max=0) still gets suffix pre-filtered
-            if STAT_CANONICAL_NAMES[string.lower(CleanString(sf.name or ""))] or (AGS.LocalizedStatAliases and AGS.LocalizedStatAliases[string.lower(CleanString(sf.name or ""))]) then
-                if not WEAPON_BASE_STATS[canon] then
+        else
+            local canon = CanonicalizeStatName(sf.name)
+            local isRawText = (sf.min == 0 and sf.max == 0)
+            if not WEAPON_BASE_STATS[canon] and not isRawText and not (baseParsed and MatchesSingleStatFilter(baseParsed, sf)) then
+                if not matchedPool[canon] then
                     return false
+                end
+            elseif isRawText and not matchedPool[canon] and not (baseParsed and MatchesSingleStatFilter(baseParsed, sf)) then
+                -- Known canonical stat in raw-text mode (min=0, max=0) still gets suffix pre-filtered
+                if STAT_CANONICAL_NAMES[string.lower(CleanString(sf.name or ""))] or (AGS.LocalizedStatAliases and AGS.LocalizedStatAliases[string.lower(CleanString(sf.name or ""))]) then
+                    if not WEAPON_BASE_STATS[canon] then
+                        return false
+                    end
                 end
             end
         end
@@ -2129,7 +2184,7 @@ local function OnItemResolved(item)
             end
             AGS:SortResults()
         end
-    elseif overBudget then
+    elseif overBudget or not PassesBaseFilter(item, true, allowOverBudget) or not PassesStatFilters(item) then
         for i = #AGS.RawResults, 1, -1 do
             if AGS.RawResults[i] == item then table.remove(AGS.RawResults, i) end
         end
@@ -2636,7 +2691,7 @@ function AGS:StartSearch()
     end
 
     local query = {
-        searchString = fl.name or "",
+        searchString = BuildBrowseSearchString(fl.name),
         minLevel = (fl.minLevel and fl.minLevel > 0) and fl.minLevel or 0,
         maxLevel = (fl.maxLevel and fl.maxLevel > 0) and fl.maxLevel or 0,
         filters = ahFilters,
@@ -3000,7 +3055,12 @@ end
 local function EnqueueResolvedOrInspectable(item)
     local allowOverBudget = item._overBudgetCandidate and true or false
     if PassesBaseFilter(item, true, allowOverBudget) then
-        if PassesStatFilters(item) then
+        if NeedsStatsInspect(item) and HasMaxStatFilter() then
+            if SuffixMightMatchStats(item.name, AGS.Filters.stats, item.parsed) then
+                item._deferredCandidate = true
+                QueueResolveCandidate(item, 2)
+            end
+        elseif PassesStatFilters(item) then
             ApplyPawnUpgrade(item, item.resolvedItemLink or item.sampleLink or item.link)
             table.insert(AGS.RawResults, item)
             local priceOK = (AGS.Filters.maxBuyout or 0) <= 0 or (item.buyoutPrice or 0) <= AGS.Filters.maxBuyout
@@ -3043,19 +3103,20 @@ local function ProcessBrowseItemWithCache(item)
     local isSingle = (#variants == 1)
     local nowEpoch = GetNowEpoch()
     for _, v in ipairs(variants) do
+        local nameOK = (not fl.name or fl.name == "") or MatchesNameFilter(v.name or item.name, fl.name)
         local vPrice = (not isSingle and v.price and v.price > (item.buyoutPrice or 0)) and v.price or (item.buyoutPrice or 0)
         local isStalePrice = (not isSingle) and (not v.updatedAt or (nowEpoch - v.updatedAt) > STALE_PRICE_AGE_SECONDS)
         local cachedOverBudget = (fl.maxBuyout and fl.maxBuyout > 0) and (vPrice > fl.maxBuyout)
         local priceOK = (not cachedOverBudget) or isStalePrice
         local statOK = true
-        if priceOK and #fl.stats > 0 then
+        if nameOK and priceOK and #fl.stats > 0 then
             -- If exact rolled stats are already in ItemDB, skip suffix-name guessing so hybrid base+suffix items are never dropped
             local dbPeek = LookupItemDB(v.link, item.ilvl, item.classID, item.subClassID, true)
             if not dbPeek and v.name and v.name ~= "" then
                 statOK = SuffixMightMatchStats(v.name, fl.stats, item.parsed)
             end
         end
-        if priceOK and statOK then
+        if nameOK and priceOK and statOK then
             local pPct, pScale, pExisting, pUpgrades
             if pawnFast then
                 pPct, pScale, pExisting, pUpgrades = EvaluatePawnUpgrade(v.link, item.itemID)
