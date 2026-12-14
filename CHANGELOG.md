@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.5.2
+
+### Improvements
+- **Improved live price accuracy during normal searches:** Multi-variant random-enchant gear with cached prices older than a minute now checks live Auction House prices automatically in the background (up to 35 unique items per search), updating prices, sorting, and sold-out listings without needing a manual **Refresh Prices** click.
+- **Improved Max price filtering on cached gear:** Random-enchant items whose older cached price was above your **Max price** cap are now checked against live Auction House prices and appear automatically if a cheaper listing is available within budget.
+
+### Bug Fixes
+- **Fixed a bug where** background price updates could clear a green **Confirm Buy** button even when the exact same auction and price were still available.
+- **Fixed a bug where** *"No matching gear found."* could flash briefly while background live price checks were still finishing.
+
 ## v1.5.1
 
 ### New Features
