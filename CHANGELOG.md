@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.6.0
+
+### New Features
+- **Added a Name search box** at the top of **Type Filters** so you can filter gear by one or more words in an item's name (such as *"Magic"* or *"Silk Owl"*). Press **Enter** to search right away, and click **Clear Filters** to reset it.
+- **Added stat exclusion using `0` as a maximum:** Setting a stat filter's **Max** field to `0` (such as **Stamina** with **Max `0`**) now excludes any gear with that stat and shows only items that have none of it.
+
 ## v1.5.2
 
 ### Improvements
